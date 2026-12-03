@@ -12,7 +12,8 @@ default student-machine download.
 
 ## Quick Start
 
-Install `curl` first if the image does not already include it:
+Official Raspberry Pi OS images (Lite and Desktop) already include `curl`.
+On another image that does not have it, install it first:
 
 ```bash
 sudo apt-get update
@@ -66,7 +67,7 @@ thinnest setup; everything beyond it is opt-in.
 | --- | --- | --- |
 | `camp` (default) | At a live camp on shared Wi-Fi | Updates repos (shallow clones), installs only missing apt packages, skips editors and heavy/optional projects. |
 | `standard` | General setup, including editors | Repos, editors, and standard dependencies; only installs what is missing or changed. |
-| `home` | On a good connection with time to spare | Refreshes apt and upgrades packages, includes heavy and optional projects, and rebuilds every project's dependencies. |
+| `home` | On a good connection with time to spare | Refreshes apt and upgrades packages, includes heavy projects, and rebuilds every project's dependencies. |
 
 ```bash
 curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | TPA_MODE=camp bash
@@ -75,7 +76,10 @@ tpa-setup plan --mode home
 ```
 
 `--include-heavy`, `--include-optional`, and `--skip-editors` still work and
-apply on top of the chosen mode.
+apply on top of the chosen mode. Optional projects such as
+`object_detection_demo` are never part of a mode; install them with the
+"Install Optional + Heavy Projects" action (option 5 in the line-mode menu) or
+`--include-optional --include-heavy`.
 
 In every mode, a repeat run is cheap: `apt-get update` only runs when a package
 is actually missing (or in `home` mode), repositories update in parallel, and a

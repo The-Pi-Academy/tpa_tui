@@ -176,9 +176,8 @@ RUN_MODES: dict[str, RunMode] = {
         RunMode(
             "home",
             "At Home (full)",
-            "Everything: refresh apt, upgrade packages, heavy and optional projects, rebuild all deps.",
+            "Refresh apt, upgrade packages, include heavy projects, rebuild all deps.",
             include_heavy=True,
-            include_optional=True,
             refresh_apt=True,
             force_deps=True,
         ),
