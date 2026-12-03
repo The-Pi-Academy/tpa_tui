@@ -13,7 +13,7 @@ from textual.containers import Horizontal, Vertical
 from textual.worker import Worker, WorkerState
 from textual.widgets import Button, DataTable, Footer, Header, Log, Static
 
-from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, RUN_MODES, RunMode
+from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, DEFAULT_RUN_MODE, RUN_MODES, RunMode
 from .installer import (
     Runner,
     clone_or_update_repositories,
@@ -246,6 +246,6 @@ class TpaSetupApp(App[None]):
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="The Pi Academy setup TUI.")
-    parser.add_argument("--mode", choices=tuple(RUN_MODES), help="Run mode preset (default: $TPA_MODE or standard).")
+    parser.add_argument("--mode", choices=tuple(RUN_MODES), help=f"Run mode preset (default: $TPA_MODE or {DEFAULT_RUN_MODE}).")
     args = parser.parse_args(argv)
     TpaSetupApp(mode=resolve_mode(args.mode)).run()

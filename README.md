@@ -59,12 +59,13 @@ TPA_SETUP_MODE=menu bash /tmp/tpa-install.sh
 ## Run modes
 
 The setup tool has three presets. Pick one with `TPA_MODE`, `--mode`, or press
-`m` in the TUI (or `m` in the line-mode menu).
+`m` in the TUI (or `m` in the line-mode menu). The default is `camp`, the
+thinnest setup; everything beyond it is opt-in.
 
 | Mode | Use it when | What it does |
 | --- | --- | --- |
-| `camp` | At a live camp on shared Wi-Fi | Updates repos (shallow clones), installs only missing apt packages, skips editors and heavy/optional projects. |
-| `standard` (default) | General setup | Repos, editors, and standard dependencies; only installs what is missing or changed. |
+| `camp` (default) | At a live camp on shared Wi-Fi | Updates repos (shallow clones), installs only missing apt packages, skips editors and heavy/optional projects. |
+| `standard` | General setup, including editors | Repos, editors, and standard dependencies; only installs what is missing or changed. |
 | `home` | On a good connection with time to spare | Refreshes apt and upgrades packages, includes heavy and optional projects, and rebuilds every project's dependencies. |
 
 ```bash

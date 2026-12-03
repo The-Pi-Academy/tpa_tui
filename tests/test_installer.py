@@ -32,6 +32,10 @@ class RecordingRunner(installer.Runner):
 
 
 class ResolveModeTests(unittest.TestCase):
+    def test_default_is_camp(self):
+        with patch.dict("os.environ", clear=True):
+            self.assertEqual(installer.resolve_mode().name, "camp")
+
     def test_env_var_selects_mode(self):
         with patch.dict("os.environ", {"TPA_MODE": "camp"}):
             self.assertEqual(installer.resolve_mode().name, "camp")

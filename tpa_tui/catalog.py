@@ -185,4 +185,4 @@ RUN_MODES: dict[str, RunMode] = {
     )
 }
 
-DEFAULT_RUN_MODE = "standard"
+DEFAULT_RUN_MODE = "camp"

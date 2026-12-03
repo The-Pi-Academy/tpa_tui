@@ -74,6 +74,7 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
         release = threading.Event()
         with patch("tpa_tui.app.install_everything", side_effect=lambda **_: release.wait(5)) as install:
             async with app.run_test() as pilot:
+                mode_before = app.mode.name
                 await pilot.press("a")
                 await pilot.press("r")
                 await pilot.press("m")
@@ -82,7 +83,7 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(install.call_count, 1)
                 self.assertIn("An install is already running; wait for it to finish.", lines)
-                self.assertEqual(app.mode.name, "standard")
+                self.assertEqual(app.mode.name, mode_before)
 
     async def test_mode_key_cycles_and_is_used_for_installs(self):
         app = TpaSetupApp(mode=RUN_MODES["standard"])
