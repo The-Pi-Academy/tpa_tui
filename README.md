@@ -56,6 +56,33 @@ curl -fsSLo /tmp/tpa-install.sh https://raw.githubusercontent.com/The-Pi-Academy
 TPA_SETUP_MODE=menu bash /tmp/tpa-install.sh
 ```
 
+## Run modes
+
+The setup tool has three presets. Pick one with `TPA_MODE`, `--mode`, or press
+`m` in the TUI (or `m` in the line-mode menu).
+
+| Mode | Use it when | What it does |
+| --- | --- | --- |
+| `camp` | At a live camp on shared Wi-Fi | Updates repos (shallow clones), installs only missing apt packages, skips editors and heavy/optional projects. |
+| `standard` (default) | General setup | Repos, editors, and standard dependencies; only installs what is missing or changed. |
+| `home` | On a good connection with time to spare | Refreshes apt and upgrades packages, includes heavy and optional projects, and rebuilds every project's dependencies. |
+
+```bash
+curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | TPA_MODE=camp bash
+tpa-setup all --mode camp
+tpa-setup plan --mode home
+```
+
+`--include-heavy`, `--include-optional`, and `--skip-editors` still work and
+apply on top of the chosen mode.
+
+In every mode, a repeat run is cheap: `apt-get update` only runs when a package
+is actually missing (or in `home` mode), repositories update in parallel, and a
+project's pip/Maven/Cargo setup is skipped when the repo has not changed since
+its last successful setup (tracked in `.git/tpa-setup-deps`). A repository that
+fails to update, for example because of local edits, is reported at the end
+instead of stopping the whole run.
+
 ## GitHub Pages
 
 The static Pages entry point lives in `docs/`. Configure GitHub Pages for this

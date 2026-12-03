@@ -138,3 +138,51 @@ EDITOR_APT_PACKAGES: tuple[str, ...] = (
     "mousepad",
     "nano",
 )
+
+
+@dataclass(frozen=True)
+class RunMode:
+    name: str
+    label: str
+    description: str
+    include_heavy: bool = False
+    include_optional: bool = False
+    editors: bool = True
+    # Refresh apt lists and reinstall every package, picking up upgrades.
+    # When False, apt only runs for packages that are not installed yet.
+    refresh_apt: bool = False
+    # Clone with --depth 1 to save bandwidth on shared networks.
+    shallow_clone: bool = False
+    # Re-run pip/setup commands even when a repo has not changed since the
+    # last successful dependency setup.
+    force_deps: bool = False
+
+
+RUN_MODES: dict[str, RunMode] = {
+    mode.name: mode
+    for mode in (
+        RunMode(
+            "camp",
+            "At Camp (minimal)",
+            "Fastest: update repos, install only what is missing, skip editors and heavy projects.",
+            editors=False,
+            shallow_clone=True,
+        ),
+        RunMode(
+            "standard",
+            "Standard",
+            "Repos, editors, and standard dependencies; only installs what is missing or changed.",
+        ),
+        RunMode(
+            "home",
+            "At Home (full)",
+            "Everything: refresh apt, upgrade packages, heavy and optional projects, rebuild all deps.",
+            include_heavy=True,
+            include_optional=True,
+            refresh_apt=True,
+            force_deps=True,
+        ),
+    )
+}
+
+DEFAULT_RUN_MODE = "standard"

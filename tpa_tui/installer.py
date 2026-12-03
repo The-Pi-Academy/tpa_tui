@@ -1,32 +1,78 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import hashlib
+import os
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .catalog import (
     ALL_REPOSITORIES,
     BASE_APT_PACKAGES,
+    DEFAULT_RUN_MODE,
     EDITOR_APT_PACKAGES,
     OPTIONAL_REPOSITORIES,
     REPOSITORIES,
+    RUN_MODES,
     WORKSPACE_NAME,
     Repository,
+    RunMode,
 )
 
 Logger = Callable[[str], None]
+
+# Parallel git operations; network-bound, so a few at once is a big win on a Pi.
+GIT_JOBS = 4
+# Written inside each repo's .git directory after a successful dependency setup.
+DEPS_STAMP = "tpa-setup-deps"
+
+COMMAND_ENV = {
+    # Never block on a username/password prompt the TUI cannot show.
+    "GIT_TERMINAL_PROMPT": "0",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+}
 
 
 def default_workspace() -> Path:
     return Path.home() / WORKSPACE_NAME
 
 
+def resolve_mode(
+    name: str | None = None,
+    include_heavy: bool = False,
+    include_optional: bool = False,
+    skip_editors: bool = False,
+) -> RunMode:
+    """Look up a run mode by name (or $TPA_MODE) and apply CLI overrides on top."""
+    name = name or os.environ.get("TPA_MODE") or DEFAULT_RUN_MODE
+    if name not in RUN_MODES:
+        raise ValueError(f"Unknown run mode {name!r}; choose from {', '.join(RUN_MODES)}.")
+    mode = RUN_MODES[name]
+    if include_heavy:
+        mode = dataclasses.replace(mode, include_heavy=True)
+    if include_optional:
+        mode = dataclasses.replace(mode, include_optional=True)
+    if skip_editors:
+        mode = dataclasses.replace(mode, editors=False)
+    return mode
+
+
 class Runner:
     def __init__(self, dry_run: bool = False, log: Logger = print) -> None:
         self.dry_run = dry_run
         self.log = log
+        # `apt-get update` is slow; run it at most once per session unless a new
+        # apt source is added.
+        self.apt_updated = False
+
+    def child(self, prefix: str) -> Runner:
+        """A runner whose output lines are prefixed, for use from parallel jobs."""
+        return Runner(dry_run=self.dry_run, log=lambda line: self.log(f"{prefix}{line}"))
 
     def run(self, command: Iterable[str], cwd: Path | None = None, check: bool = True) -> int:
         command = tuple(command)
@@ -41,6 +87,8 @@ class Runner:
         process = subprocess.Popen(
             command,
             cwd=str(cwd) if cwd else None,
+            env={**os.environ, **COMMAND_ENV},
+            stdin=subprocess.DEVNULL,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -62,7 +110,44 @@ def apt_available() -> bool:
     return has_command("apt-get") and has_command("sudo")
 
 
-def install_apt_packages(runner: Runner, packages: Iterable[str]) -> None:
+def installed_apt_packages(packages: Iterable[str]) -> set[str]:
+    """Return the subset of packages dpkg reports as installed, in one call."""
+    result = subprocess.run(
+        ("dpkg-query", "-W", "-f=${Package} ${db:Status-Abbrev}\n", *packages),
+        capture_output=True,
+        text=True,
+    )
+    installed: set[str] = set()
+    for line in result.stdout.splitlines():
+        name, _, status = line.partition(" ")
+        if status.startswith("ii"):
+            installed.add(name)
+    return installed
+
+
+def apt_package_available(package: str) -> bool:
+    result = subprocess.run(
+        ("apt-cache", "show", package),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def apt_update(runner: Runner) -> None:
+    if runner.apt_updated:
+        return
+    runner.run(("sudo", "apt-get", "update"))
+    runner.apt_updated = True
+
+
+def install_apt_packages(runner: Runner, packages: Iterable[str], refresh: bool = False) -> None:
+    """Install apt packages.
+
+    By default only packages that are not installed yet are touched, so a
+    machine that is already set up never waits on `apt-get update`. With
+    refresh=True every package is passed to apt, which also upgrades them.
+    """
     packages = tuple(dict.fromkeys(packages))
     if not packages:
         return
@@ -71,11 +156,19 @@ def install_apt_packages(runner: Runner, packages: Iterable[str]) -> None:
         runner.log(f"Needed packages: {', '.join(packages)}")
         return
 
-    runner.run(("sudo", "apt-get", "update"))
+    if not refresh:
+        installed = installed_apt_packages(packages)
+        missing = tuple(package for package in packages if package not in installed)
+        if not missing:
+            runner.log(f"Apt packages already installed: {', '.join(packages)}")
+            return
+        runner.log(f"Missing apt packages: {', '.join(missing)}")
+        packages = missing
+
+    apt_update(runner)
     available: list[str] = []
     for package in packages:
-        code = runner.run(("apt-cache", "show", package), check=False)
-        if code == 0:
+        if apt_package_available(package):
             available.append(package)
         else:
             runner.log(f"Package not found in apt repositories: {package}")
@@ -86,7 +179,12 @@ def install_apt_packages(runner: Runner, packages: Iterable[str]) -> None:
 def maybe_install_vscode_repo(runner: Runner) -> None:
     if not apt_available():
         return
-    if runner.run(("apt-cache", "show", "code"), check=False) == 0:
+    if "code" in installed_apt_packages(("code",)):
+        return
+    # Raspberry Pi OS ships `code` in its own archive; make sure the package
+    # lists are current before deciding the Microsoft repository is needed.
+    apt_update(runner)
+    if apt_package_available("code"):
         return
     arch = subprocess.check_output(("dpkg", "--print-architecture"), text=True).strip()
     if arch not in {"amd64", "arm64", "armhf"}:
@@ -104,36 +202,79 @@ def maybe_install_vscode_repo(runner: Runner) -> None:
     runner.run(("sudo", "chmod", "0644", "/etc/apt/keyrings/packages.microsoft.gpg"))
     repo = f"deb [arch={arch} signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main"
     runner.run(("bash", "-lc", f"echo {repo!r} | sudo tee /etc/apt/sources.list.d/vscode.list >/dev/null"))
+    # The new source needs its own package list.
+    runner.apt_updated = False
 
 
 def selected_repositories(include_optional: bool = False) -> tuple[Repository, ...]:
     return ALL_REPOSITORIES if include_optional else REPOSITORIES
 
 
-def clone_or_update_repositories(
-    runner: Runner,
-    workspace: Path = default_workspace(),
-    include_optional: bool = False,
-) -> None:
-    workspace.mkdir(parents=True, exist_ok=True)
-    for repo in selected_repositories(include_optional):
-        destination = workspace / repo.name
+def sync_repository(runner: Runner, repo: Repository, workspace: Path, shallow: bool = False) -> bool:
+    destination = workspace / repo.name
+    try:
         if (destination / ".git").exists():
             runner.run(("git", "pull", "--ff-only"), cwd=destination)
         elif destination.exists():
             runner.log(f"Skipping {repo.name}: {destination} exists but is not a git repository.")
         else:
-            runner.run(("git", "clone", repo.url, str(destination)))
+            depth = ("--depth", "1") if shallow else ()
+            runner.run(("git", "clone", *depth, repo.url, str(destination)))
+    except (subprocess.CalledProcessError, OSError) as error:
+        runner.log(f"Could not update {repo.name}: {error}")
+        return False
+    return True
 
 
-def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path) -> None:
+def clone_or_update_repositories(
+    runner: Runner,
+    workspace: Path = default_workspace(),
+    include_optional: bool = False,
+    shallow: bool = False,
+) -> list[str]:
+    """Clone or pull every selected repository in parallel.
+
+    A failing repository (for example local edits that block a fast-forward)
+    is reported but does not stop the others. Returns the names that failed.
+    """
+    workspace.mkdir(parents=True, exist_ok=True)
+    repos = selected_repositories(include_optional)
+    with ThreadPoolExecutor(max_workers=GIT_JOBS) as pool:
+        results = list(
+            pool.map(
+                lambda repo: sync_repository(runner.child(f"[{repo.name}] "), repo, workspace, shallow),
+                repos,
+            )
+        )
+    return [repo.name for repo, ok in zip(repos, results) if not ok]
+
+
+def deps_fingerprint(repo: Repository, repo_dir: Path) -> str | None:
+    """Identify the repo commit + catalog entry that dependencies were set up for."""
+    try:
+        head = subprocess.run(
+            ("git", "rev-parse", "HEAD"),
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    spec = hashlib.sha1(repr((repo.requirements, repo.setup_commands)).encode()).hexdigest()[:12]
+    return f"{head} {spec}"
+
+
+def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path, force: bool = False) -> None:
     if not repo.requirements:
         return
     venv = repo_dir / ".venv"
-    if not (venv / "bin" / "python").exists():
-        runner.run(("python3", "-m", "venv", str(venv)))
     python = venv / "bin" / "python"
-    runner.run((str(python), "-m", "pip", "install", "--upgrade", "pip", "wheel"))
+    created = not python.exists()
+    if created:
+        runner.run(("python3", "-m", "venv", str(venv)))
+    if created or force:
+        runner.run((str(python), "-m", "pip", "install", "--upgrade", "pip", "wheel"))
     for requirement in repo.requirements:
         req_path = repo_dir / requirement
         if req_path.exists():
@@ -142,155 +283,199 @@ def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path
             runner.log(f"Missing requirements file for {repo.name}: {requirement}")
 
 
-def run_repo_setup_commands(runner: Runner, repo: Repository, repo_dir: Path) -> None:
+def run_repo_setup_commands(runner: Runner, repo: Repository, repo_dir: Path) -> bool:
+    """Run the repo's setup commands. Returns False if any had to be skipped."""
+    complete = True
     for command in repo.setup_commands:
         if not has_command(command[0]):
             runner.log(f"Skipping {repo.name} setup command: {command[0]} is not installed.")
+            complete = False
             continue
         cwd = repo_dir / "rust" if repo.name == "sort-algo-visualizer" and command[0] == "cargo" else repo_dir
         runner.run(command, cwd=cwd)
+    return complete
+
+
+def install_repo_dependencies(runner: Runner, repo: Repository, repo_dir: Path, force: bool = False) -> None:
+    if not repo.requirements and not repo.setup_commands:
+        return
+    fingerprint = deps_fingerprint(repo, repo_dir)
+    stamp = repo_dir / ".git" / DEPS_STAMP
+    venv_ready = not repo.requirements or (repo_dir / ".venv" / "bin" / "python").exists()
+    if not force and fingerprint and venv_ready and stamp.exists() and stamp.read_text() == fingerprint:
+        runner.log(f"{repo.name}: dependencies up to date (repo unchanged since last setup).")
+        return
+    install_python_requirements(runner, repo, repo_dir, force=force)
+    complete = run_repo_setup_commands(runner, repo, repo_dir)
+    if fingerprint and complete and not runner.dry_run:
+        stamp.write_text(fingerprint)
+
+
+def install_system_packages(runner: Runner, mode: RunMode) -> None:
+    packages: list[str] = list(BASE_APT_PACKAGES)
+    for repo in selected_repositories(mode.include_optional):
+        if mode.include_heavy or not repo.heavy:
+            packages.extend(repo.apt_packages)
+    install_apt_packages(runner, packages, refresh=mode.refresh_apt)
+    if mode.editors:
+        maybe_install_vscode_repo(runner)
+        install_apt_packages(runner, EDITOR_APT_PACKAGES, refresh=mode.refresh_apt)
+
+
+def install_project_dependencies(
+    runner: Runner,
+    workspace: Path = default_workspace(),
+    mode: RunMode = RUN_MODES[DEFAULT_RUN_MODE],
+) -> list[str]:
+    """Set up each downloaded repo's Python/Java/Rust dependencies. Returns names that failed."""
+    failed: list[str] = []
+    for repo in selected_repositories(mode.include_optional):
+        if not repo.requirements and not repo.setup_commands:
+            continue
+        if repo.heavy and not mode.include_heavy:
+            runner.log(f"Skipping heavier dependency setup for {repo.name}.")
+            continue
+        repo_dir = workspace / repo.name
+        if not repo_dir.exists():
+            runner.log(f"Skipping dependency setup for {repo.name}: repository is not downloaded yet.")
+            continue
+        try:
+            install_repo_dependencies(runner, repo, repo_dir, force=mode.force_deps)
+        except (subprocess.CalledProcessError, OSError) as error:
+            runner.log(f"Dependency setup failed for {repo.name}: {error}")
+            failed.append(repo.name)
+    return failed
 
 
 def install_dependencies(
     runner: Runner,
     workspace: Path = default_workspace(),
-    include_heavy: bool = False,
-    editors: bool = True,
-    include_optional: bool = False,
-) -> None:
-    install_apt_packages(runner, BASE_APT_PACKAGES)
+    mode: RunMode = RUN_MODES[DEFAULT_RUN_MODE],
+) -> list[str]:
+    install_system_packages(runner, mode)
+    return install_project_dependencies(runner, workspace, mode)
 
-    packages: list[str] = []
-    if editors:
-        maybe_install_vscode_repo(runner)
-        packages.extend(EDITOR_APT_PACKAGES)
-    for repo in selected_repositories(include_optional):
-        if include_heavy or not repo.heavy:
-            packages.extend(repo.apt_packages)
-    install_apt_packages(runner, packages)
 
-    for repo in selected_repositories(include_optional):
-        if repo.heavy and not include_heavy:
-            runner.log(f"Skipping heavier dependency setup for {repo.name}.")
-            continue
-        repo_dir = workspace / repo.name
-        if repo_dir.exists():
-            install_python_requirements(runner, repo, repo_dir)
-            run_repo_setup_commands(runner, repo, repo_dir)
-        else:
-            runner.log(f"Skipping dependency setup for {repo.name}: repository is not downloaded yet.")
+def report_result(runner: Runner, failed: list[str], started: float) -> None:
+    elapsed = time.monotonic() - started
+    if failed:
+        runner.log(f"Finished in {elapsed:.0f}s with problems in: {', '.join(failed)}")
+        runner.log("Scroll up for the error output; rerun to retry just the failed steps.")
+    else:
+        runner.log(f"Finished in {elapsed:.0f}s.")
 
 
 def install_everything(
     dry_run: bool = False,
     workspace: Path = default_workspace(),
-    include_heavy: bool = False,
-    editors: bool = True,
-    include_optional: bool = False,
+    mode: RunMode = RUN_MODES[DEFAULT_RUN_MODE],
     log: Logger = print,
-) -> None:
+) -> list[str]:
+    started = time.monotonic()
     runner = Runner(dry_run=dry_run, log=log)
-    install_apt_packages(runner, BASE_APT_PACKAGES)
-    clone_or_update_repositories(runner, workspace, include_optional=include_optional)
-    install_dependencies(
+    runner.log(f"Run mode: {mode.label} - {mode.description}")
+    install_system_packages(runner, mode)
+    failed = clone_or_update_repositories(
         runner,
         workspace,
-        include_heavy=include_heavy,
-        editors=editors,
-        include_optional=include_optional,
+        include_optional=mode.include_optional,
+        shallow=mode.shallow_clone,
     )
+    failed += install_project_dependencies(runner, workspace, mode)
+    report_result(runner, failed, started)
+    return failed
 
 
 def print_plan(
-    include_heavy: bool = False,
-    editors: bool = True,
-    include_optional: bool = False,
+    mode: RunMode = RUN_MODES[DEFAULT_RUN_MODE],
+    workspace: Path = default_workspace(),
     log: Logger = print,
 ) -> None:
-    log(f"Workspace: {default_workspace()}")
+    log(f"Run mode: {mode.label} - {mode.description}")
+    log(f"Workspace: {workspace}")
     log("Target platform: Raspberry Pi OS 64-bit on Raspberry Pi 4 or newer.")
     log("Repositories:")
-    for repo in selected_repositories(include_optional):
-        marker = "heavy deps opt-in" if repo.heavy and not include_heavy else "heavy" if repo.heavy else "standard"
+    for repo in selected_repositories(mode.include_optional):
+        marker = "heavy deps skipped" if repo.heavy and not mode.include_heavy else "heavy" if repo.heavy else "standard"
         log(f"  - {repo.name} ({repo.kind}, {marker})")
-    if not include_optional:
-        log("Optional repositories:")
+    if not mode.include_optional:
+        log("Optional repositories (not included in this mode):")
         for repo in OPTIONAL_REPOSITORIES:
-            log(f"  - {repo.name} ({repo.kind}, opt in with --include-optional)")
+            log(f"  - {repo.name} ({repo.kind})")
     packages = set(BASE_APT_PACKAGES)
-    if editors:
+    if mode.editors:
         packages.update(EDITOR_APT_PACKAGES)
-    for repo in selected_repositories(include_optional):
-        if include_heavy or not repo.heavy:
+    for repo in selected_repositories(mode.include_optional):
+        if mode.include_heavy or not repo.heavy:
             packages.update(repo.apt_packages)
-    log("Apt packages:")
+    if mode.refresh_apt:
+        log("Apt packages (refresh lists and install/upgrade all):")
+    else:
+        log("Apt packages (only missing ones are installed):")
     log("  " + ", ".join(sorted(packages)))
-    log("Python requirements:")
-    for repo in selected_repositories(include_optional):
-        if repo.requirements and (include_heavy or not repo.heavy):
-            log(f"  - {repo.name}: {', '.join(repo.requirements)}")
+    if not mode.editors:
+        log("Editors: skipped in this mode.")
+    log("Project dependencies (rerun only when the repo changed):" if not mode.force_deps else "Project dependencies (always rerun):")
+    for repo in selected_repositories(mode.include_optional):
+        if (repo.requirements or repo.setup_commands) and (mode.include_heavy or not repo.heavy):
+            steps = [*repo.requirements, *(" ".join(command) for command in repo.setup_commands)]
+            log(f"  - {repo.name}: {', '.join(steps)}")
 
 
 def run_line_menu(
     dry_run: bool = False,
     workspace: Path = default_workspace(),
-    include_heavy: bool = False,
-    editors: bool = True,
-    include_optional: bool = False,
+    mode: RunMode = RUN_MODES[DEFAULT_RUN_MODE],
 ) -> int:
     runner = Runner(dry_run=dry_run)
     while True:
         print()
         print("The Pi Academy Setup")
         print(f"Workspace: {workspace}")
+        print(f"Run mode: {mode.label} - {mode.description}")
         print("1. Install / update everything")
         print("2. Download or update repositories")
         print("3. Install editors")
         print("4. Install dependencies")
         print("5. Install optional + heavy projects")
         print("6. Show install plan")
+        print(f"m. Change run mode ({', '.join(RUN_MODES)})")
         print("q. Quit")
         choice = input("Choose an option: ").strip().lower()
 
         if choice in {"q", "quit", "exit"}:
             return 0
+        if choice == "m":
+            name = input(f"Run mode [{', '.join(RUN_MODES)}]: ").strip().lower()
+            if name in RUN_MODES:
+                mode = RUN_MODES[name]
+            else:
+                print(f"Unknown run mode: {name}")
+            continue
         if choice == "1":
-            install_everything(
-                dry_run=dry_run,
-                workspace=workspace,
-                include_heavy=include_heavy,
-                editors=editors,
-                include_optional=include_optional,
-            )
-            return 0
+            failed = install_everything(dry_run=dry_run, workspace=workspace, mode=mode)
+            return 1 if failed else 0
         if choice == "2":
-            clone_or_update_repositories(runner, workspace, include_optional=include_optional)
-            return 0
+            failed = clone_or_update_repositories(
+                runner, workspace, include_optional=mode.include_optional, shallow=mode.shallow_clone
+            )
+            return 1 if failed else 0
         if choice == "3":
             maybe_install_vscode_repo(runner)
-            install_apt_packages(runner, EDITOR_APT_PACKAGES)
+            install_apt_packages(runner, EDITOR_APT_PACKAGES, refresh=mode.refresh_apt)
             return 0
         if choice == "4":
-            install_dependencies(
-                runner,
-                workspace,
-                include_heavy=include_heavy,
-                editors=False,
-                include_optional=include_optional,
-            )
-            return 0
+            failed = install_dependencies(runner, workspace, dataclasses.replace(mode, editors=False))
+            return 1 if failed else 0
         if choice == "5":
-            clone_or_update_repositories(runner, workspace, include_optional=True)
-            install_dependencies(
-                runner,
-                workspace,
-                include_heavy=True,
-                editors=False,
-                include_optional=True,
+            full = dataclasses.replace(mode, include_heavy=True, include_optional=True, editors=False)
+            failed = clone_or_update_repositories(
+                runner, workspace, include_optional=True, shallow=full.shallow_clone
             )
-            return 0
+            failed += install_dependencies(runner, workspace, full)
+            return 1 if failed else 0
         if choice == "6":
-            print_plan(include_heavy=include_heavy, editors=editors, include_optional=include_optional)
+            print_plan(mode=mode, workspace=workspace)
             continue
 
         print(f"Unknown option: {choice}")
@@ -299,6 +484,12 @@ def run_line_menu(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install The Pi Academy coding projects.")
     parser.add_argument("action", choices=("all", "repos", "deps", "plan", "menu"), nargs="?", default="all")
+    parser.add_argument(
+        "--mode",
+        choices=tuple(RUN_MODES),
+        help=f"Run mode preset (default: $TPA_MODE or {DEFAULT_RUN_MODE}). "
+        + " ".join(f"{mode.name}: {mode.description}" for mode in RUN_MODES.values()),
+    )
     parser.add_argument("--workspace", type=Path, default=default_workspace())
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--include-heavy", action="store_true", help="Install large ML/Rust dependency sets.")
@@ -307,38 +498,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-editors", action="store_true", help="Skip VS Code and kid-friendly editors.")
     args = parser.parse_args(argv)
 
+    try:
+        mode = resolve_mode(args.mode, args.include_heavy, args.include_optional, args.skip_editors)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.skip_heavy:
+        mode = dataclasses.replace(mode, include_heavy=False)
+
     runner = Runner(dry_run=args.dry_run)
-    include_heavy = args.include_heavy and not args.skip_heavy
-    editors = not args.skip_editors
     if args.action == "menu":
-        return run_line_menu(
-            dry_run=args.dry_run,
-            workspace=args.workspace,
-            include_heavy=include_heavy,
-            editors=editors,
-            include_optional=args.include_optional,
-        )
+        return run_line_menu(dry_run=args.dry_run, workspace=args.workspace, mode=mode)
     if args.action == "plan":
-        print_plan(include_heavy=include_heavy, editors=editors, include_optional=args.include_optional)
-    elif args.action == "repos":
-        clone_or_update_repositories(runner, args.workspace, include_optional=args.include_optional)
+        print_plan(mode=mode, workspace=args.workspace)
+        return 0
+    if args.action == "repos":
+        failed = clone_or_update_repositories(
+            runner, args.workspace, include_optional=mode.include_optional, shallow=mode.shallow_clone
+        )
     elif args.action == "deps":
-        install_dependencies(
-            runner,
-            args.workspace,
-            include_heavy=include_heavy,
-            editors=editors,
-            include_optional=args.include_optional,
-        )
+        failed = install_dependencies(runner, args.workspace, mode)
     else:
-        install_everything(
-            dry_run=args.dry_run,
-            workspace=args.workspace,
-            include_heavy=include_heavy,
-            editors=editors,
-            include_optional=args.include_optional,
-        )
-    return 0
+        failed = install_everything(dry_run=args.dry_run, workspace=args.workspace, mode=mode)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

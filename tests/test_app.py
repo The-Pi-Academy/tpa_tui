@@ -1,11 +1,13 @@
 from contextlib import suppress
 import subprocess
+import threading
 import unittest
 from unittest.mock import patch
 
 from textual.worker import WorkerFailed, WorkerState
 
 from tpa_tui.app import TpaSetupApp
+from tpa_tui.catalog import RUN_MODES
 
 
 class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -58,6 +60,42 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(worker.state, WorkerState.ERROR)
                         self.assertIsInstance(worker.error, FileNotFoundError)
                         self.assertFalse(worker.exit_on_error)
+
+    async def test_second_install_is_refused_while_one_is_running(self):
+        app = TpaSetupApp()
+        lines = []
+        original = app.log_line
+
+        def capture(line):
+            lines.append(line)
+            original(line)
+
+        app.log_line = capture
+        release = threading.Event()
+        with patch("tpa_tui.app.install_everything", side_effect=lambda **_: release.wait(5)) as install:
+            async with app.run_test() as pilot:
+                await pilot.press("a")
+                await pilot.press("r")
+                await pilot.press("m")
+                release.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                self.assertEqual(install.call_count, 1)
+                self.assertIn("An install is already running; wait for it to finish.", lines)
+                self.assertEqual(app.mode.name, "standard")
+
+    async def test_mode_key_cycles_and_is_used_for_installs(self):
+        app = TpaSetupApp(mode=RUN_MODES["standard"])
+        with patch("tpa_tui.app.install_everything") as install:
+            async with app.run_test() as pilot:
+                await pilot.press("m")
+                self.assertEqual(app.mode.name, "home")
+                await pilot.press("m")
+                self.assertEqual(app.mode.name, "camp")
+                await pilot.press("a")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+        self.assertEqual(install.call_args.kwargs["mode"].name, "camp")
 
 
 if __name__ == "__main__":
