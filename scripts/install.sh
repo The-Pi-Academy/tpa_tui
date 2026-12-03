@@ -52,10 +52,19 @@ else
   fi
 fi
 
-log "Preparing Python environment..."
-python3 -m venv "$TUI_DIR/.venv"
-"$TUI_DIR/.venv/bin/python" -m pip install --upgrade pip wheel
-"$TUI_DIR/.venv/bin/python" -m pip install -e "$TUI_DIR"
+# The editable install picks up code changes on its own, so pip only needs to
+# run when the venv is new or pyproject.toml (the dependency list) changed.
+VENV_STAMP="$TUI_DIR/.venv/.tpa-installed"
+PYPROJECT_HASH="$(git -C "$TUI_DIR" hash-object pyproject.toml)"
+if [ -x "$TUI_DIR/.venv/bin/tpa-tui" ] && [ "$(cat "$VENV_STAMP" 2>/dev/null)" = "$PYPROJECT_HASH" ]; then
+  log "Python environment is up to date."
+else
+  log "Preparing Python environment..."
+  python3 -m venv "$TUI_DIR/.venv"
+  "$TUI_DIR/.venv/bin/python" -m pip install --upgrade pip wheel
+  "$TUI_DIR/.venv/bin/python" -m pip install -e "$TUI_DIR"
+  printf '%s\n' "$PYPROJECT_HASH" >"$VENV_STAMP"
+fi
 
 if [ "${TPA_SETUP_MODE:-}" = "menu" ] || { [ -z "${TPA_SETUP_MODE:-}" ] && [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; }; then
   log "Launching line-mode setup menu..."

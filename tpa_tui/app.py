@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import argparse
+import dataclasses
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.worker import Worker, WorkerState
 from textual.widgets import Button, DataTable, Footer, Header, Log, Static
 
-from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES
+from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, DEFAULT_RUN_MODE, RUN_MODES, RunMode
 from .installer import (
     Runner,
     clone_or_update_repositories,
@@ -16,7 +21,9 @@ from .installer import (
     install_apt_packages,
     install_dependencies,
     install_everything,
+    maybe_install_vscode_repo,
     print_plan,
+    resolve_mode,
 )
 
 
@@ -33,11 +40,11 @@ class TpaSetupApp(App[None]):
     }
 
     #title {
-        padding: 1 2;
+        padding: 0 2;
         background: #2b1b0d;
         color: #fff8ed;
         border: tall #d17914;
-        height: 5;
+        height: auto;
     }
 
     #actions {
@@ -73,20 +80,21 @@ class TpaSetupApp(App[None]):
         Binding("r", "repos", "Repos", priority=True),
         Binding("d", "dependencies", "Deps", priority=True),
         Binding("a", "all", "All", priority=True),
+        Binding("m", "cycle_mode", "Mode", priority=True),
     ]
 
-    def __init__(self, workspace: Path | None = None) -> None:
+    def __init__(self, workspace: Path | None = None, mode: RunMode | None = None) -> None:
         super().__init__()
         self.workspace = workspace or default_workspace()
+        self.mode = mode or resolve_mode()
+        # Output from installer threads is queued here and written in batches by
+        # a timer, so a chatty apt/pip run never waits on the screen to redraw.
+        self.pending_lines: deque[str] = deque()
+        self.install_worker: Worker | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        yield Static(
-            "The Pi Academy Setup\n"
-            f"Workspace: {self.workspace}\n"
-            "Prepare Raspberry Pi OS 64-bit camp machines with repos, editors, and project dependencies.",
-            id="title",
-        )
+        yield Static(self.title_text(), id="title")
         with Horizontal():
             with Vertical(id="actions"):
                 yield Button("Install / Update Everything", id="all", variant="primary")
@@ -104,18 +112,62 @@ class TpaSetupApp(App[None]):
                 for repo in OPTIONAL_REPOSITORIES:
                     table.add_row(repo.name, repo.kind, "optional")
                 yield table
-                yield Log(id="log", highlight=True)
+                yield Log(id="log", highlight=True, max_lines=5000)
         yield Footer()
 
     def on_mount(self) -> None:
         self.title = "The Pi Academy Setup"
+        self.set_interval(0.2, self.flush_pending_lines)
+        self.log_line(f"Run mode: {self.mode.label}. Press 'm' to change it.")
         self.log_line("Ready. Press 'a' to install everything or 'p' to preview the plan.")
+
+    def title_text(self) -> str:
+        return (
+            "The Pi Academy Setup\n"
+            f"Run mode: {self.mode.label} - {self.mode.description} (press m to change)\n"
+            f"Workspace: {self.workspace}"
+        )
 
     def log_line(self, line: str) -> None:
         self.query_one("#log", Log).write_line(line)
 
+    def queue_line(self, line: str) -> None:
+        # Called from worker threads; deque.append is thread-safe.
+        self.pending_lines.append(line)
+
+    def flush_pending_lines(self) -> None:
+        lines: list[str] = []
+        while self.pending_lines:
+            lines.append(self.pending_lines.popleft())
+        if lines:
+            self.query_one("#log", Log).write_lines(lines)
+
+    def busy(self) -> bool:
+        return self.install_worker is not None and not self.install_worker.is_finished
+
+    def start(self, message: str, worker: Callable[[], Worker]) -> None:
+        # Two installs at once would fight over the apt/dpkg lock.
+        if self.busy():
+            self.log_line("An install is already running; wait for it to finish.")
+            return
+        self.log_line(message)
+        self.install_worker = worker()
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.state in (WorkerState.ERROR, WorkerState.SUCCESS):
+            self.flush_pending_lines()
+        if event.state == WorkerState.ERROR:
+            error = event.worker.error
+            self.log_line(f"Install failed ({event.worker.name}): {type(error).__name__}: {error}")
+            self.log_line(
+                "Setup stopped before completion. Review the command output above, "
+                "resolve the error, then retry. The setup menu is still available."
+            )
+        elif event.state == WorkerState.SUCCESS:
+            self.log_line(f"Completed: {event.worker.name}")
+
     def runner(self) -> Runner:
-        return Runner(log=lambda line: self.call_from_thread(self.log_line, line))
+        return Runner(log=self.queue_line)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         match event.button.id:
@@ -134,59 +186,66 @@ class TpaSetupApp(App[None]):
             case "quit":
                 self.exit()
 
+    def action_cycle_mode(self) -> None:
+        if self.busy():
+            self.log_line("Wait for the current install to finish before changing the run mode.")
+            return
+        names = list(RUN_MODES)
+        self.mode = RUN_MODES[names[(names.index(self.mode.name) + 1) % len(names)]]
+        self.query_one("#title", Static).update(self.title_text())
+        self.log_line(f"Run mode: {self.mode.label} - {self.mode.description}")
+
     def action_plan(self) -> None:
-        print_plan(log=self.log_line)
+        print_plan(mode=self.mode, workspace=self.workspace, log=self.log_line)
 
     def action_repos(self) -> None:
-        self.log_line("Starting repository download/update...")
-        self.install_repos()
+        self.start("Starting repository download/update...", self.install_repos)
 
-    @work(thread=True)
+    @work(thread=True, exit_on_error=False)
     def install_repos(self) -> None:
-        clone_or_update_repositories(self.runner(), self.workspace)
-
-    def action_dependencies(self) -> None:
-        self.log_line("Starting standard dependency install...")
-        self.install_standard_dependencies()
-
-    @work(thread=True)
-    def install_standard_dependencies(self) -> None:
-        install_dependencies(self.runner(), self.workspace, include_heavy=False, editors=False)
-
-    def action_optional(self) -> None:
-        self.log_line("Starting optional/heavy project install...")
-        self.install_optional_projects()
-
-    @work(thread=True)
-    def install_optional_projects(self) -> None:
-        clone_or_update_repositories(self.runner(), self.workspace, include_optional=True)
-        install_dependencies(
+        clone_or_update_repositories(
             self.runner(),
             self.workspace,
-            include_heavy=True,
-            editors=False,
-            include_optional=True,
+            include_optional=self.mode.include_optional,
+            shallow=self.mode.shallow_clone,
         )
+
+    def action_dependencies(self) -> None:
+        self.start("Starting dependency install...", self.install_standard_dependencies)
+
+    @work(thread=True, exit_on_error=False)
+    def install_standard_dependencies(self) -> None:
+        install_dependencies(self.runner(), self.workspace, dataclasses.replace(self.mode, editors=False))
+
+    def action_optional(self) -> None:
+        self.start("Starting optional/heavy project install...", self.install_optional_projects)
+
+    @work(thread=True, exit_on_error=False)
+    def install_optional_projects(self) -> None:
+        mode = dataclasses.replace(self.mode, include_heavy=True, include_optional=True, editors=False)
+        runner = self.runner()
+        clone_or_update_repositories(runner, self.workspace, include_optional=True, shallow=mode.shallow_clone)
+        install_dependencies(runner, self.workspace, mode)
 
     def install_editors(self) -> None:
-        self.log_line("Starting editor install...")
-        self.install_editor_packages()
+        self.start("Starting editor install...", self.install_editor_packages)
 
-    @work(thread=True)
+    @work(thread=True, exit_on_error=False)
     def install_editor_packages(self) -> None:
-        install_apt_packages(self.runner(), EDITOR_APT_PACKAGES)
+        runner = self.runner()
+        maybe_install_vscode_repo(runner)
+        install_apt_packages(runner, EDITOR_APT_PACKAGES, refresh=self.mode.refresh_apt)
 
     def action_all(self) -> None:
-        self.log_line("Starting full install/update...")
-        self.install_all_projects()
+        self.start(f"Starting full install/update ({self.mode.label})...", self.install_all_projects)
 
-    @work(thread=True)
+    @work(thread=True, exit_on_error=False)
     def install_all_projects(self) -> None:
-        install_everything(
-            workspace=self.workspace,
-            log=lambda line: self.call_from_thread(self.log_line, line),
-        )
+        install_everything(workspace=self.workspace, mode=self.mode, log=self.queue_line)
 
 
-def main() -> None:
-    TpaSetupApp().run()
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="The Pi Academy setup TUI.")
+    parser.add_argument("--mode", choices=tuple(RUN_MODES), help=f"Run mode preset (default: $TPA_MODE or {DEFAULT_RUN_MODE}).")
+    args = parser.parse_args(argv)
+    TpaSetupApp(mode=resolve_mode(args.mode)).run()
