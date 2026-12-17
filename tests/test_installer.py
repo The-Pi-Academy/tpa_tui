@@ -24,6 +24,11 @@ class RecordingRunner(installer.Runner):
     def run(self, command, cwd=None, check=True):
         command = tuple(command)
         self.commands.append(command)
+        if command[:3] == ("python3", "-m", "venv"):
+            # Like the real command, leave a venv behind even if a later step fails.
+            python = Path(command[3]) / "bin" / "python"
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.touch()
         if any(name in " ".join(command) for name in self.fail):
             if check:
                 raise subprocess.CalledProcessError(1, command)
@@ -127,6 +132,48 @@ class RepoTests(unittest.TestCase):
         runner = RecordingRunner()
         installer.install_repo_dependencies(runner, self.repo, self.repo_dir)
         self.assertEqual(runner.commands, [("true",)])
+
+    def python_repo(self):
+        (self.repo_dir / "requirements.txt").write_text("flask\n")
+        git("add", ".", cwd=self.repo_dir)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "reqs", cwd=self.repo_dir)
+        return Repository("demo", "unused", "Python", "demo", requirements=("requirements.txt",))
+
+    def pip_installs(self, runner):
+        return [command for command in runner.commands if command[1:5] == ("-m", "pip", "install", "-r")]
+
+    def test_uncommitted_requirements_edit_triggers_rebuild(self):
+        repo = self.python_repo()
+        installer.install_repo_dependencies(RecordingRunner(), repo, self.repo_dir)
+        (self.repo_dir / "requirements.txt").write_text("flask\nrequests\n")
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, repo, self.repo_dir)
+        self.assertEqual(len(self.pip_installs(runner)), 1)
+
+    def test_uncommitted_pom_edit_triggers_rebuild(self):
+        (self.repo_dir / "pom.xml").write_text("<project/>")
+        git("add", ".", cwd=self.repo_dir)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pom", cwd=self.repo_dir)
+        installer.install_repo_dependencies(RecordingRunner(), self.repo, self.repo_dir)
+        (self.repo_dir / "pom.xml").write_text("<project><dependencies/></project>")
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, self.repo, self.repo_dir)
+        self.assertEqual(runner.commands, [("true",)])
+
+    def test_failed_repair_is_retried_despite_old_success_stamp(self):
+        repo = self.python_repo()
+        installer.install_repo_dependencies(RecordingRunner(), repo, self.repo_dir)
+        self.assertTrue((self.repo_dir / ".git" / installer.DEPS_STAMP).exists())
+
+        # The venv disappears, and the rebuild fails after recreating it.
+        (self.repo_dir / ".venv" / "bin" / "python").unlink()
+        with self.assertRaises(subprocess.CalledProcessError):
+            installer.install_repo_dependencies(RecordingRunner(fail={"pip"}), repo, self.repo_dir)
+        self.assertTrue((self.repo_dir / ".venv" / "bin" / "python").exists())
+
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, repo, self.repo_dir)
+        self.assertEqual(len(self.pip_installs(runner)), 1)
 
     def test_one_failing_repo_does_not_stop_the_rest(self):
         repos = (

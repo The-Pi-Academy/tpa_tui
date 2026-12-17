@@ -16,6 +16,7 @@ from textual.widgets import Button, DataTable, Footer, Header, Log, Static
 from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, DEFAULT_RUN_MODE, RUN_MODES, RunMode
 from .installer import (
     Runner,
+    SetupIncomplete,
     clone_or_update_repositories,
     default_workspace,
     install_apt_packages,
@@ -23,6 +24,7 @@ from .installer import (
     install_everything,
     maybe_install_vscode_repo,
     print_plan,
+    raise_if_failed,
     resolve_mode,
 )
 
@@ -156,7 +158,10 @@ class TpaSetupApp(App[None]):
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
         if event.state in (WorkerState.ERROR, WorkerState.SUCCESS):
             self.flush_pending_lines()
-        if event.state == WorkerState.ERROR:
+        if event.state == WorkerState.ERROR and isinstance(event.worker.error, SetupIncomplete):
+            self.log_line(f"Finished with problems ({event.worker.name}): {event.worker.error}.")
+            self.log_line("Everything else was set up. Review the output above, then rerun to retry the failed steps.")
+        elif event.state == WorkerState.ERROR:
             error = event.worker.error
             self.log_line(f"Install failed ({event.worker.name}): {type(error).__name__}: {error}")
             self.log_line(
@@ -203,11 +208,13 @@ class TpaSetupApp(App[None]):
 
     @work(thread=True, exit_on_error=False)
     def install_repos(self) -> None:
-        clone_or_update_repositories(
-            self.runner(),
-            self.workspace,
-            include_optional=self.mode.include_optional,
-            shallow=self.mode.shallow_clone,
+        raise_if_failed(
+            clone_or_update_repositories(
+                self.runner(),
+                self.workspace,
+                include_optional=self.mode.include_optional,
+                shallow=self.mode.shallow_clone,
+            )
         )
 
     def action_dependencies(self) -> None:
@@ -215,7 +222,9 @@ class TpaSetupApp(App[None]):
 
     @work(thread=True, exit_on_error=False)
     def install_standard_dependencies(self) -> None:
-        install_dependencies(self.runner(), self.workspace, dataclasses.replace(self.mode, editors=False))
+        raise_if_failed(
+            install_dependencies(self.runner(), self.workspace, dataclasses.replace(self.mode, editors=False))
+        )
 
     def action_optional(self) -> None:
         self.start("Starting optional/heavy project install...", self.install_optional_projects)
@@ -224,8 +233,9 @@ class TpaSetupApp(App[None]):
     def install_optional_projects(self) -> None:
         mode = dataclasses.replace(self.mode, include_heavy=True, include_optional=True, editors=False)
         runner = self.runner()
-        clone_or_update_repositories(runner, self.workspace, include_optional=True, shallow=mode.shallow_clone)
-        install_dependencies(runner, self.workspace, mode)
+        failed = clone_or_update_repositories(runner, self.workspace, include_optional=True, shallow=mode.shallow_clone)
+        failed += install_dependencies(runner, self.workspace, mode)
+        raise_if_failed(failed)
 
     def install_editors(self) -> None:
         self.start("Starting editor install...", self.install_editor_packages)
@@ -241,7 +251,7 @@ class TpaSetupApp(App[None]):
 
     @work(thread=True, exit_on_error=False)
     def install_all_projects(self) -> None:
-        install_everything(workspace=self.workspace, mode=self.mode, log=self.queue_line)
+        raise_if_failed(install_everything(workspace=self.workspace, mode=self.mode, log=self.queue_line))
 
 
 def main(argv: list[str] | None = None) -> None:

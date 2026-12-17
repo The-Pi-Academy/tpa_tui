@@ -22,7 +22,7 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         app.log_line = capture
         failure = subprocess.CalledProcessError(1, ["mvn", "-q", "dependency:go-offline"])
-        with patch("tpa_tui.app.install_everything", side_effect=failure) as install:
+        with patch("tpa_tui.app.install_everything", side_effect=failure, return_value=[]) as install:
             async with app.run_test() as pilot:
                 await pilot.press("a")
                 with suppress(WorkerFailed):
@@ -72,7 +72,7 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         app.log_line = capture
         release = threading.Event()
-        with patch("tpa_tui.app.install_everything", side_effect=lambda **_: release.wait(5)) as install:
+        with patch("tpa_tui.app.install_everything", side_effect=lambda **_: release.wait(5) and []) as install:
             async with app.run_test() as pilot:
                 mode_before = app.mode.name
                 await pilot.press("a")
@@ -87,7 +87,7 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mode_key_cycles_and_is_used_for_installs(self):
         app = TpaSetupApp(mode=RUN_MODES["standard"])
-        with patch("tpa_tui.app.install_everything") as install:
+        with patch("tpa_tui.app.install_everything", return_value=[]) as install:
             async with app.run_test() as pilot:
                 await pilot.press("m")
                 self.assertEqual(app.mode.name, "home")
@@ -97,6 +97,55 @@ class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
                 await app.workers.wait_for_complete()
                 await pilot.pause()
         self.assertEqual(install.call_args.kwargs["mode"].name, "camp")
+
+    async def test_returned_failures_are_not_reported_as_completed(self):
+        cases = (
+            ("r", "clone_or_update_repositories", "install_repos"),
+            ("d", "install_dependencies", "install_standard_dependencies"),
+            ("a", "install_everything", "install_all_projects"),
+        )
+        for key, dependency, worker_name in cases:
+            with self.subTest(worker=worker_name):
+                app = TpaSetupApp()
+                lines = []
+                original = app.log_line
+
+                def capture(line, original=original):
+                    lines.append(line)
+                    original(line)
+
+                app.log_line = capture
+                with patch(f"tpa_tui.app.{dependency}", return_value=["gpio-led-api"]):
+                    async with app.run_test() as pilot:
+                        await pilot.press(key)
+                        with suppress(WorkerFailed):
+                            await app.workers.wait_for_complete()
+                        await pilot.pause()
+                self.assertIn(f"Finished with problems ({worker_name}): problems in gpio-led-api.", lines)
+                self.assertNotIn(f"Completed: {worker_name}", lines)
+
+    async def test_optional_install_reports_failures_from_both_steps(self):
+        app = TpaSetupApp()
+        lines = []
+        original = app.log_line
+
+        def capture(line):
+            lines.append(line)
+            original(line)
+
+        app.log_line = capture
+        with patch("tpa_tui.app.clone_or_update_repositories", return_value=["object_detection_demo"]), patch(
+            "tpa_tui.app.install_dependencies", return_value=["sort-algo-visualizer"]
+        ):
+            async with app.run_test() as pilot:
+                app.action_optional()
+                with suppress(WorkerFailed):
+                    await app.workers.wait_for_complete()
+                await pilot.pause()
+        self.assertIn(
+            "Finished with problems (install_optional_projects): problems in object_detection_demo, sort-algo-visualizer.",
+            lines,
+        )
 
 
 if __name__ == "__main__":

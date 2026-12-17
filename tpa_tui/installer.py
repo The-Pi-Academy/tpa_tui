@@ -30,6 +30,9 @@ Logger = Callable[[str], None]
 GIT_JOBS = 4
 # Written inside each repo's .git directory after a successful dependency setup.
 DEPS_STAMP = "tpa-setup-deps"
+# Dependency manifests read by setup commands, hashed into the stamp so that
+# uncommitted edits to them still trigger a rebuild.
+SETUP_MANIFESTS = ("pom.xml", "Cargo.toml", "Cargo.lock")
 
 COMMAND_ENV = {
     # Never block on a username/password prompt the TUI cannot show.
@@ -60,6 +63,19 @@ def resolve_mode(
     if skip_editors:
         mode = dataclasses.replace(mode, editors=False)
     return mode
+
+
+class SetupIncomplete(Exception):
+    """Raised after a run that kept going past per-repo failures."""
+
+    def __init__(self, failed: list[str]) -> None:
+        super().__init__(f"problems in {', '.join(failed)}")
+        self.failed = failed
+
+
+def raise_if_failed(failed: list[str]) -> None:
+    if failed:
+        raise SetupIncomplete(failed)
 
 
 class Runner:
@@ -249,8 +265,21 @@ def clone_or_update_repositories(
     return [repo.name for repo, ok in zip(repos, results) if not ok]
 
 
+def setup_command_cwd(repo: Repository, repo_dir: Path, command: tuple[str, ...]) -> Path:
+    return repo_dir / "rust" if repo.name == "sort-algo-visualizer" and command[0] == "cargo" else repo_dir
+
+
+def dependency_inputs(repo: Repository, repo_dir: Path) -> list[Path]:
+    """Files whose contents decide what a repo's dependency setup installs."""
+    paths = [repo_dir / requirement for requirement in repo.requirements]
+    for command in repo.setup_commands:
+        cwd = setup_command_cwd(repo, repo_dir, command)
+        paths.extend(cwd / name for name in SETUP_MANIFESTS)
+    return list(dict.fromkeys(paths))
+
+
 def deps_fingerprint(repo: Repository, repo_dir: Path) -> str | None:
-    """Identify the repo commit + catalog entry that dependencies were set up for."""
+    """Identify the repo commit, catalog entry, and manifest contents dependencies were set up for."""
     try:
         head = subprocess.run(
             ("git", "rev-parse", "HEAD"),
@@ -261,8 +290,11 @@ def deps_fingerprint(repo: Repository, repo_dir: Path) -> str | None:
         ).stdout.strip()
     except (subprocess.CalledProcessError, OSError):
         return None
-    spec = hashlib.sha1(repr((repo.requirements, repo.setup_commands)).encode()).hexdigest()[:12]
-    return f"{head} {spec}"
+    digest = hashlib.sha1(repr((repo.requirements, repo.setup_commands)).encode())
+    for path in dependency_inputs(repo, repo_dir):
+        digest.update(str(path.relative_to(repo_dir)).encode())
+        digest.update(path.read_bytes() if path.is_file() else b"<missing>")
+    return f"{head} {digest.hexdigest()[:12]}"
 
 
 def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path, force: bool = False) -> None:
@@ -291,8 +323,7 @@ def run_repo_setup_commands(runner: Runner, repo: Repository, repo_dir: Path) ->
             runner.log(f"Skipping {repo.name} setup command: {command[0]} is not installed.")
             complete = False
             continue
-        cwd = repo_dir / "rust" if repo.name == "sort-algo-visualizer" and command[0] == "cargo" else repo_dir
-        runner.run(command, cwd=cwd)
+        runner.run(command, cwd=setup_command_cwd(repo, repo_dir, command))
     return complete
 
 
@@ -305,6 +336,9 @@ def install_repo_dependencies(runner: Runner, repo: Repository, repo_dir: Path, 
     if not force and fingerprint and venv_ready and stamp.exists() and stamp.read_text() == fingerprint:
         runner.log(f"{repo.name}: dependencies up to date (repo unchanged since last setup).")
         return
+    if not runner.dry_run:
+        # A half-finished rebuild must not be mistaken for the last good setup.
+        stamp.unlink(missing_ok=True)
     install_python_requirements(runner, repo, repo_dir, force=force)
     complete = run_repo_setup_commands(runner, repo, repo_dir)
     if fingerprint and complete and not runner.dry_run:
