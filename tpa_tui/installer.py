@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -100,6 +101,10 @@ class Runner:
         if self.dry_run:
             return 0
 
+        # Output is piped and the TUI owns the terminal, so sudo must never
+        # prompt here. -n makes it fail fast if the cached login has expired.
+        if command[:1] == ("sudo",) and command[1:2] != ("-n",):
+            command = ("sudo", "-n", *command[1:])
         process = subprocess.Popen(
             command,
             cwd=str(cwd) if cwd else None,
@@ -120,6 +125,55 @@ class Runner:
 
 def has_command(name: str) -> bool:
     return shutil.which(name) is not None
+
+
+def sudo_needed() -> bool:
+    return has_command("sudo") and has_command("apt-get") and os.geteuid() != 0
+
+
+def sudo_cached() -> bool:
+    """True when sudo will not ask for a password right now."""
+    return subprocess.run(("sudo", "-n", "true"), capture_output=True).returncode == 0
+
+
+def authenticate_sudo() -> bool:
+    """Ask for the sudo password once, on the real terminal.
+
+    Must run while this process owns the terminal (before the TUI starts, or
+    inside App.suspend()). Later `sudo -n` calls then use sudo's credential
+    cache instead of prompting in the middle of an install.
+    """
+    if not sudo_needed() or sudo_cached():
+        return True
+    print("Administrator access is needed to install packages. Enter your password for sudo.")
+    return subprocess.run(("sudo", "-v")).returncode == 0
+
+
+class SudoKeepAlive:
+    """Refresh sudo's credential cache so long installs never re-prompt."""
+
+    def __init__(self, interval: float = 60.0) -> None:
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            subprocess.run(("sudo", "-n", "-v"), capture_output=True)
+
+    def start(self) -> SudoKeepAlive:
+        if sudo_needed():
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def __enter__(self) -> SudoKeepAlive:
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
 
 
 def apt_available() -> bool:
@@ -212,12 +266,12 @@ def maybe_install_vscode_repo(runner: Runner) -> None:
             "bash",
             "-lc",
             "curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | "
-            "gpg --dearmor | sudo tee /etc/apt/keyrings/packages.microsoft.gpg >/dev/null",
+            "gpg --dearmor | sudo -n tee /etc/apt/keyrings/packages.microsoft.gpg >/dev/null",
         )
     )
     runner.run(("sudo", "chmod", "0644", "/etc/apt/keyrings/packages.microsoft.gpg"))
     repo = f"deb [arch={arch} signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main"
-    runner.run(("bash", "-lc", f"echo {repo!r} | sudo tee /etc/apt/sources.list.d/vscode.list >/dev/null"))
+    runner.run(("bash", "-lc", f"echo {repo!r} | sudo -n tee /etc/apt/sources.list.d/vscode.list >/dev/null"))
     # The new source needs its own package list.
     runner.apt_updated = False
 
@@ -543,6 +597,17 @@ def main(argv: list[str] | None = None) -> int:
         mode = dataclasses.replace(mode, include_heavy=False)
 
     runner = Runner(dry_run=args.dry_run)
+    needs_sudo = args.action not in ("plan", "repos") or not has_command("git")
+    if needs_sudo and not args.dry_run:
+        if not authenticate_sudo():
+            print("sudo authentication failed.")
+            return 1
+        with SudoKeepAlive():
+            return run_action(args, runner, mode)
+    return run_action(args, runner, mode)
+
+
+def run_action(args: argparse.Namespace, runner: Runner, mode: RunMode) -> int:
     if args.action == "menu":
         return run_line_menu(dry_run=args.dry_run, workspace=args.workspace, mode=mode)
     if args.action == "plan":

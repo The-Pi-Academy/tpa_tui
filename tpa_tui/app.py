@@ -21,8 +21,13 @@ from .installer import (
     default_workspace,
     install_apt_packages,
     install_dependencies,
+    SudoKeepAlive,
+    authenticate_sudo,
+    has_command,
     install_everything,
     maybe_install_vscode_repo,
+    sudo_cached,
+    sudo_needed,
     print_plan,
     raise_if_failed,
     resolve_mode,
@@ -93,6 +98,7 @@ class TpaSetupApp(App[None]):
         # a timer, so a chatty apt/pip run never waits on the screen to redraw.
         self.pending_lines: deque[str] = deque()
         self.install_worker: Worker | None = None
+        self.sudo_keepalive: SudoKeepAlive | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -147,15 +153,42 @@ class TpaSetupApp(App[None]):
     def busy(self) -> bool:
         return self.install_worker is not None and not self.install_worker.is_finished
 
-    def start(self, message: str, worker: Callable[[], Worker]) -> None:
+    def start(self, message: str, worker: Callable[[], Worker], sudo: bool = True) -> None:
         # Two installs at once would fight over the apt/dpkg lock.
         if self.busy():
             self.log_line("An install is already running; wait for it to finish.")
             return
+        if sudo and not self.ensure_sudo():
+            return
         self.log_line(message)
         self.install_worker = worker()
 
+    def ensure_sudo(self) -> bool:
+        """Ask for the sudo password on the real terminal, outside the TUI.
+
+        Typing a password into a terminal the TUI is also reading from drops
+        keystrokes, so the TUI is suspended while sudo prompts.
+        """
+        if not sudo_needed():
+            return True
+        if not sudo_cached():
+            with self.suspend():
+                ok = authenticate_sudo()
+            if not ok:
+                self.log_line("sudo password was not accepted. Press the button again to retry.")
+                return False
+        if self.sudo_keepalive is None:
+            self.sudo_keepalive = SudoKeepAlive().start()
+        return True
+
+    def stop_sudo_keepalive(self) -> None:
+        if self.sudo_keepalive is not None:
+            self.sudo_keepalive.stop()
+            self.sudo_keepalive = None
+
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.state in (WorkerState.ERROR, WorkerState.SUCCESS, WorkerState.CANCELLED):
+            self.stop_sudo_keepalive()
         if event.state in (WorkerState.ERROR, WorkerState.SUCCESS):
             self.flush_pending_lines()
         if event.state == WorkerState.ERROR and isinstance(event.worker.error, SetupIncomplete):
@@ -204,7 +237,7 @@ class TpaSetupApp(App[None]):
         print_plan(mode=self.mode, workspace=self.workspace, log=self.log_line)
 
     def action_repos(self) -> None:
-        self.start("Starting repository download/update...", self.install_repos)
+        self.start("Starting repository download/update...", self.install_repos, sudo=not has_command("git"))
 
     @work(thread=True, exit_on_error=False)
     def install_repos(self) -> None:
