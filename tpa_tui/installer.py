@@ -254,6 +254,9 @@ def clone_or_update_repositories(
     is reported but does not stop the others. Returns the names that failed.
     """
     workspace.mkdir(parents=True, exist_ok=True)
+    if not has_command("git"):
+        runner.log("git is missing; installing it first.")
+        install_apt_packages(runner, ("git",))
     repos = selected_repositories(include_optional)
     with ThreadPoolExecutor(max_workers=GIT_JOBS) as pool:
         results = list(

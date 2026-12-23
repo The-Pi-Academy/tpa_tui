@@ -12,19 +12,38 @@ default student-machine download.
 
 ## Quick Start
 
-Official Raspberry Pi OS images (Lite and Desktop) already include `curl`.
-On another image that does not have it, install it first:
+The setup tool is one file, `tpa.pyz`, that bundles the TUI and its Python
+dependencies. It only needs `python3`, which Raspberry Pi OS includes. It
+installs `git` itself if that is missing.
+
+Download it with `wget` (included on Raspberry Pi OS), a browser, or a USB stick:
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y curl
+wget https://github.com/The-Pi-Academy/tpa_tui/releases/latest/download/tpa.pyz
+python3 tpa.pyz
 ```
 
-Then launch the setup tool:
+The `tpa.pyz` command line accepts the same actions as `tpa-setup`:
+
+```bash
+python3 tpa.pyz plan
+python3 tpa.pyz all --mode camp
+python3 tpa.pyz menu
+```
+
+The older script installer (needs `curl`, creates a venv) still works:
 
 ```bash
 curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | bash
 ```
+
+To build `tpa.pyz` yourself (any machine with `python3` and `pip`):
+
+```bash
+scripts/build_pyz.sh   # writes dist/tpa.pyz
+```
+
+Pushing a tag such as `v0.1.0` builds it and attaches it to a GitHub Release.
 
 For local development:
 
