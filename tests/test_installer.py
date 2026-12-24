@@ -1,3 +1,6 @@
+import contextlib
+import dataclasses
+import io
 import subprocess
 import tempfile
 import unittest
@@ -5,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tpa_tui import installer
-from tpa_tui.catalog import RUN_MODES, Repository
+from tpa_tui.config import RUN_MODES, Repository
 
 
 class RecordingRunner(installer.Runner):
@@ -26,9 +29,12 @@ class RecordingRunner(installer.Runner):
         self.commands.append(command)
         if command[:3] == ("python3", "-m", "venv"):
             # Like the real command, leave a venv behind even if a later step fails.
-            python = Path(command[3]) / "bin" / "python"
+            venv = Path(command[-1])
+            python = venv / "bin" / "python"
             python.parent.mkdir(parents=True, exist_ok=True)
             python.touch()
+            system_site = "true" if "--system-site-packages" in command else "false"
+            (venv / "pyvenv.cfg").write_text(f"home = /usr/bin\ninclude-system-site-packages = {system_site}\n")
         if any(name in " ".join(command) for name in self.fail):
             if check:
                 raise subprocess.CalledProcessError(1, command)
@@ -53,6 +59,46 @@ class ResolveModeTests(unittest.TestCase):
     def test_unknown_mode(self):
         with self.assertRaises(ValueError):
             installer.resolve_mode("beach")
+
+    def test_include_editors_keeps_the_rest_of_camp(self):
+        camp = installer.resolve_mode("camp")
+        mode = installer.resolve_mode("camp", include_editors=True)
+        self.assertFalse(camp.editors)
+        self.assertTrue(mode.editors)
+        self.assertEqual(dataclasses.replace(mode, editors=False), camp)
+
+    def test_include_and_skip_editors_conflict(self):
+        with self.assertRaises(ValueError):
+            installer.resolve_mode("camp", skip_editors=True, include_editors=True)
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = installer.main(list(argv))
+        return code, output.getvalue().splitlines()
+
+    def test_camp_plan_with_include_editors_lists_editors(self):
+        code, lines = self.run_main("plan", "--mode", "camp", "--include-editors")
+        self.assertEqual(code, 0)
+        self.assertNotIn("Editors: skipped in this mode.", lines)
+        self.assertIn("thonny", " ".join(lines))
+        self.assertIn("  - sort-algo-visualizer (C++/Rust, heavy deps skipped)", lines)
+
+    def test_camp_all_with_include_editors_installs_editors_with_shallow_clones(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "apt_available", return_value=True), patch.object(
+            installer, "installed_apt_packages", return_value=set()
+        ), patch.object(installer, "apt_package_available", return_value=True):
+            code, lines = self.run_main("all", "--mode", "camp", "--include-editors", "--dry-run", "--workspace", tmp)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("$ sudo apt-get install -y code thonny geany mousepad nano") for line in lines))
+        self.assertTrue(any("git clone --depth 1" in line for line in lines))
+
+    def test_include_and_skip_editors_together_is_an_error(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+            installer.main(["plan", "--include-editors", "--skip-editors"])
+        self.assertEqual(caught.exception.code, 2)
 
 
 @patch("tpa_tui.installer.apt_available", return_value=True)
@@ -175,6 +221,40 @@ class RepoTests(unittest.TestCase):
         installer.install_repo_dependencies(runner, repo, self.repo_dir)
         self.assertEqual(len(self.pip_installs(runner)), 1)
 
+    def venv_commands(self, runner):
+        return [command for command in runner.commands if command[:3] == ("python3", "-m", "venv")]
+
+    def test_system_site_packages_venv_is_created_with_flag(self):
+        repo = dataclasses.replace(self.python_repo(), system_site_packages=True)
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, repo, self.repo_dir)
+        venv = str(self.repo_dir / ".venv")
+        self.assertEqual(self.venv_commands(runner), [("python3", "-m", "venv", "--system-site-packages", venv)])
+        self.assertTrue(installer.venv_uses_system_site(self.repo_dir / ".venv"))
+
+    def test_default_venv_has_no_flag(self):
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, self.python_repo(), self.repo_dir)
+        self.assertEqual(self.venv_commands(runner), [("python3", "-m", "venv", str(self.repo_dir / ".venv"))])
+
+    def test_turning_on_system_site_packages_updates_existing_venv_once(self):
+        repo = self.python_repo()
+        installer.install_repo_dependencies(RecordingRunner(), repo, self.repo_dir)
+        self.assertFalse(installer.venv_uses_system_site(self.repo_dir / ".venv"))
+
+        repo = dataclasses.replace(repo, system_site_packages=True)
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, repo, self.repo_dir)
+        venv = str(self.repo_dir / ".venv")
+        self.assertEqual(self.venv_commands(runner), [("python3", "-m", "venv", "--system-site-packages", venv)])
+        self.assertEqual(len(self.pip_installs(runner)), 1)
+        self.assertTrue(installer.venv_uses_system_site(self.repo_dir / ".venv"))
+
+        # Nothing changed since, so the next run is skipped entirely.
+        runner = RecordingRunner()
+        installer.install_repo_dependencies(runner, repo, self.repo_dir)
+        self.assertEqual(runner.commands, [])
+
     def test_one_failing_repo_does_not_stop_the_rest(self):
         repos = (
             Repository("demo", "unused", "", ""),
@@ -189,6 +269,26 @@ class RepoTests(unittest.TestCase):
             ("git", "clone", "--depth", "1", "https://example.invalid/fresh.git", str(self.workspace / "fresh")),
             runner.commands,
         )
+
+
+class LineMenuTests(unittest.TestCase):
+    def run_menu(self, answer):
+        with patch("builtins.input", return_value=answer), patch("builtins.print") as printed, patch(
+            "tpa_tui.installer.clone_or_update_repositories", return_value=[]
+        ) as repos, patch("tpa_tui.installer.install_everything", return_value=[]) as everything:
+            installer.run_line_menu(dry_run=True)
+        options = [call.args[0] for call in printed.call_args_list if call.args and call.args[0][:2] in {"1.", "6."}]
+        return repos, everything, options
+
+    def test_empty_answer_downloads_repositories(self):
+        repos, everything, options = self.run_menu("")
+        self.assertEqual(repos.call_count, 1)
+        self.assertEqual(everything.call_count, 0)
+        self.assertEqual(options, ["1. Download or update repositories (default)", "6. Install / update everything"])
+
+    def test_install_everything_is_option_6(self):
+        repos, everything, _ = self.run_menu("6")
+        self.assertEqual((repos.call_count, everything.call_count), (0, 1))
 
 
 class PlanTests(unittest.TestCase):

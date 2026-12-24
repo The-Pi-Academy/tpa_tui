@@ -16,20 +16,40 @@ The setup tool is one file, `tpa.pyz`, that bundles the TUI and its Python
 dependencies. It only needs `python3`, which Raspberry Pi OS includes. It
 installs `git` itself if that is missing.
 
-Download it with `wget` (included on Raspberry Pi OS), a browser, or a USB stick:
+### 1. Download the setup tool
+
+Use `wget` (included on Raspberry Pi OS), a browser, or a USB stick:
 
 ```bash
 wget https://github.com/The-Pi-Academy/tpa_tui/releases/latest/download/tpa.pyz
+```
+
+### 2. Run it
+
+**Interactive setup (TUI):** pick options with the arrow keys and run them
+with Enter or Space.
+
+```bash
 python3 tpa.pyz
 ```
 
-The `tpa.pyz` command line accepts the same actions as `tpa-setup`:
+**Camp setup (recommended for camps):** one command that downloads or
+updates the camp projects, installs the editors, and sets up standard
+dependencies. It asks for the sudo password once at the start.
 
 ```bash
-python3 tpa.pyz plan
-python3 tpa.pyz all --mode camp
-python3 tpa.pyz menu
+python3 tpa.pyz all --mode camp --include-editors
 ```
+
+Add `--include-heavy` for the sort-algo-visualizer Rust/SDL setup. Preview
+any command without changing the machine by replacing `all` with `plan`:
+
+```bash
+python3 tpa.pyz plan --mode camp --include-editors
+```
+
+The `tpa.pyz` command line accepts the same actions as `tpa-setup`
+(`all`, `repos`, `deps`, `plan`, `menu`).
 
 The older script installer (needs `curl`, creates a venv) still works:
 
@@ -94,10 +114,12 @@ tpa-setup all --mode camp
 tpa-setup plan --mode home
 ```
 
-`--include-heavy`, `--include-optional`, and `--skip-editors` still work and
-apply on top of the chosen mode. Optional projects such as
+`--include-heavy`, `--include-optional`, `--include-editors`, and
+`--skip-editors` apply on top of the chosen mode. For example,
+`--mode camp --include-editors` keeps camp's shallow clones and
+missing-only installs but adds the editors. Optional projects such as
 `object_detection_demo` are never part of a mode; install them with the
-"Install Optional + Heavy Projects" action (option 5 in the line-mode menu) or
+"Install Optional + Heavy Projects" action (option 4 in the line-mode menu) or
 `--include-optional --include-heavy`.
 
 In every mode, a repeat run is cheap: `apt-get update` only runs when a package

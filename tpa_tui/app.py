@@ -13,7 +13,7 @@ from textual.containers import Horizontal, Vertical
 from textual.worker import Worker, WorkerState
 from textual.widgets import Button, DataTable, Footer, Header, Log, Static
 
-from .catalog import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, DEFAULT_RUN_MODE, RUN_MODES, RunMode
+from .config import EDITOR_APT_PACKAGES, OPTIONAL_REPOSITORIES, REPOSITORIES, DEFAULT_RUN_MODE, RUN_MODES, RunMode
 from .installer import (
     Runner,
     SetupIncomplete,
@@ -32,6 +32,33 @@ from .installer import (
     raise_if_failed,
     resolve_mode,
 )
+
+
+class ActionMenu(Vertical):
+    """The button column: up/down move between buttons, Enter or Space runs one."""
+
+    BINDINGS = [
+        Binding("up", "move(-1)", "Up", show=False),
+        Binding("down", "move(1)", "Down", show=False),
+        Binding("space", "press", "Run", show=False),
+    ]
+
+    def action_move(self, step: int) -> None:
+        buttons = list(self.query(Button))
+        if not buttons:
+            return
+        focused = self.app.focused
+        if focused in buttons:
+            index = (buttons.index(focused) + step) % len(buttons)
+        else:
+            index = 0 if step > 0 else len(buttons) - 1
+        buttons[index].focus()
+
+    def action_press(self) -> None:
+        # Enter is handled by Button itself; Space does the same thing here.
+        focused = self.app.focused
+        if isinstance(focused, Button) and focused in self.query(Button):
+            focused.press()
 
 
 class TpaSetupApp(App[None]):
@@ -104,13 +131,14 @@ class TpaSetupApp(App[None]):
         yield Header(show_clock=True)
         yield Static(self.title_text(), id="title")
         with Horizontal():
-            with Vertical(id="actions"):
-                yield Button("Install / Update Everything", id="all", variant="primary")
-                yield Button("Download or Update Repositories", id="repos")
+            with ActionMenu(id="actions"):
+                # First button gets focus at startup, so Enter runs the default.
+                yield Button("Download or Update Repositories", id="repos", variant="primary")
                 yield Button("Install Editors", id="editors")
                 yield Button("Install Dependencies", id="deps")
                 yield Button("Install Optional + Heavy Projects", id="optional")
                 yield Button("Show Dry-Run Plan", id="plan")
+                yield Button("Install / Update Everything", id="all")
                 yield Button("Quit", id="quit")
             with Vertical():
                 table = DataTable(id="repos")
@@ -127,7 +155,8 @@ class TpaSetupApp(App[None]):
         self.title = "The Pi Academy Setup"
         self.set_interval(0.2, self.flush_pending_lines)
         self.log_line(f"Run mode: {self.mode.label}. Press 'm' to change it.")
-        self.log_line("Ready. Press 'a' to install everything or 'p' to preview the plan.")
+        self.log_line("Ready. Use the arrow keys to pick an option and Enter or Space to run it.")
+        self.log_line("Shortcuts: 'r' repositories, 'a' everything, 'p' preview the plan.")
 
     def title_text(self) -> str:
         return (
