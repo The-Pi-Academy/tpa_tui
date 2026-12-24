@@ -12,17 +12,21 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .catalog import (
+from .config import (
     ALL_REPOSITORIES,
     BASE_APT_PACKAGES,
     DEFAULT_RUN_MODE,
     EDITOR_APT_PACKAGES,
     OPTIONAL_REPOSITORIES,
+    PLATFORM,
     REPOSITORIES,
     RUN_MODES,
+    VSCODE,
     WORKSPACE_NAME,
     Repository,
     RunMode,
+    command,
+    expand,
 )
 
 Logger = Callable[[str], None]
@@ -51,12 +55,17 @@ def resolve_mode(
     include_heavy: bool = False,
     include_optional: bool = False,
     skip_editors: bool = False,
+    include_editors: bool = False,
 ) -> RunMode:
     """Look up a run mode by name (or $TPA_MODE) and apply CLI overrides on top."""
     name = name or os.environ.get("TPA_MODE") or DEFAULT_RUN_MODE
     if name not in RUN_MODES:
         raise ValueError(f"Unknown run mode {name!r}; choose from {', '.join(RUN_MODES)}.")
+    if include_editors and skip_editors:
+        raise ValueError("--include-editors and --skip-editors cannot be used together.")
     mode = RUN_MODES[name]
+    if include_editors:
+        mode = dataclasses.replace(mode, editors=True)
     if include_heavy:
         mode = dataclasses.replace(mode, include_heavy=True)
     if include_optional:
@@ -128,7 +137,7 @@ def has_command(name: str) -> bool:
 
 
 def sudo_needed() -> bool:
-    return has_command("sudo") and has_command("apt-get") and os.geteuid() != 0
+    return apt_available() and os.geteuid() != 0
 
 
 def sudo_cached() -> bool:
@@ -177,27 +186,27 @@ class SudoKeepAlive:
 
 
 def apt_available() -> bool:
-    return has_command("apt-get") and has_command("sudo")
+    return all(has_command(name) for name in PLATFORM.requires)
 
 
 def installed_apt_packages(packages: Iterable[str]) -> set[str]:
-    """Return the subset of packages dpkg reports as installed, in one call."""
+    """Return the subset of packages reported as installed, in one call."""
     result = subprocess.run(
-        ("dpkg-query", "-W", "-f=${Package} ${db:Status-Abbrev}\n", *packages),
+        command("list_installed", packages=tuple(packages)),
         capture_output=True,
         text=True,
     )
     installed: set[str] = set()
     for line in result.stdout.splitlines():
         name, _, status = line.partition(" ")
-        if status.startswith("ii"):
+        if status.startswith(PLATFORM.installed_status):
             installed.add(name)
     return installed
 
 
 def apt_package_available(package: str) -> bool:
     result = subprocess.run(
-        ("apt-cache", "show", package),
+        command("available", package=package),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -207,7 +216,7 @@ def apt_package_available(package: str) -> bool:
 def apt_update(runner: Runner) -> None:
     if runner.apt_updated:
         return
-    runner.run(("sudo", "apt-get", "update"))
+    runner.run(command("update"))
     runner.apt_updated = True
 
 
@@ -243,35 +252,25 @@ def install_apt_packages(runner: Runner, packages: Iterable[str], refresh: bool 
         else:
             runner.log(f"Package not found in apt repositories: {package}")
     if available:
-        runner.run(("sudo", "apt-get", "install", "-y", *available))
+        runner.run(command("install", packages=available))
 
 
 def maybe_install_vscode_repo(runner: Runner) -> None:
     if not apt_available():
         return
-    if "code" in installed_apt_packages(("code",)):
+    if VSCODE.package in installed_apt_packages((VSCODE.package,)):
         return
     # Raspberry Pi OS ships `code` in its own archive; make sure the package
     # lists are current before deciding the Microsoft repository is needed.
     apt_update(runner)
-    if apt_package_available("code"):
+    if apt_package_available(VSCODE.package):
         return
-    arch = subprocess.check_output(("dpkg", "--print-architecture"), text=True).strip()
-    if arch not in {"amd64", "arm64", "armhf"}:
+    arch = subprocess.check_output(command("architecture"), text=True).strip()
+    if arch not in VSCODE.architectures:
         runner.log(f"Skipping VS Code repository setup for unsupported architecture: {arch}")
         return
-    runner.run(("sudo", "install", "-d", "-m", "0755", "/etc/apt/keyrings"))
-    runner.run(
-        (
-            "bash",
-            "-lc",
-            "curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | "
-            "gpg --dearmor | sudo -n tee /etc/apt/keyrings/packages.microsoft.gpg >/dev/null",
-        )
-    )
-    runner.run(("sudo", "chmod", "0644", "/etc/apt/keyrings/packages.microsoft.gpg"))
-    repo = f"deb [arch={arch} signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main"
-    runner.run(("bash", "-lc", f"echo {repo!r} | sudo -n tee /etc/apt/sources.list.d/vscode.list >/dev/null"))
+    for step in VSCODE.setup:
+        runner.run(expand(step, {"arch": arch}))
     # The new source needs its own package list.
     runner.apt_updated = False
 
@@ -284,12 +283,12 @@ def sync_repository(runner: Runner, repo: Repository, workspace: Path, shallow: 
     destination = workspace / repo.name
     try:
         if (destination / ".git").exists():
-            runner.run(("git", "pull", "--ff-only"), cwd=destination)
+            runner.run(command("git_pull"), cwd=destination)
         elif destination.exists():
             runner.log(f"Skipping {repo.name}: {destination} exists but is not a git repository.")
         else:
-            depth = ("--depth", "1") if shallow else ()
-            runner.run(("git", "clone", *depth, repo.url, str(destination)))
+            depth = command("git_shallow") if shallow else ()
+            runner.run(command("git_clone", shallow=depth, url=repo.url, dest=destination))
     except (subprocess.CalledProcessError, OSError) as error:
         runner.log(f"Could not update {repo.name}: {error}")
         return False
@@ -322,16 +321,15 @@ def clone_or_update_repositories(
     return [repo.name for repo, ok in zip(repos, results) if not ok]
 
 
-def setup_command_cwd(repo: Repository, repo_dir: Path, command: tuple[str, ...]) -> Path:
-    return repo_dir / "rust" if repo.name == "sort-algo-visualizer" and command[0] == "cargo" else repo_dir
+def setup_command_cwd(repo: Repository, repo_dir: Path) -> Path:
+    return repo_dir / repo.setup_cwd if repo.setup_cwd else repo_dir
 
 
 def dependency_inputs(repo: Repository, repo_dir: Path) -> list[Path]:
     """Files whose contents decide what a repo's dependency setup installs."""
     paths = [repo_dir / requirement for requirement in repo.requirements]
-    for command in repo.setup_commands:
-        cwd = setup_command_cwd(repo, repo_dir, command)
-        paths.extend(cwd / name for name in SETUP_MANIFESTS)
+    if repo.setup_commands:
+        paths.extend(setup_command_cwd(repo, repo_dir) / name for name in SETUP_MANIFESTS)
     return list(dict.fromkeys(paths))
 
 
@@ -339,7 +337,7 @@ def deps_fingerprint(repo: Repository, repo_dir: Path) -> str | None:
     """Identify the repo commit, catalog entry, and manifest contents dependencies were set up for."""
     try:
         head = subprocess.run(
-            ("git", "rev-parse", "HEAD"),
+            command("git_head"),
             cwd=repo_dir,
             capture_output=True,
             text=True,
@@ -347,11 +345,27 @@ def deps_fingerprint(repo: Repository, repo_dir: Path) -> str | None:
         ).stdout.strip()
     except (subprocess.CalledProcessError, OSError):
         return None
+    # Extra settings are added only when set, so existing stamps stay valid.
     digest = hashlib.sha1(repr((repo.requirements, repo.setup_commands)).encode())
+    if repo.system_site_packages:
+        digest.update(b"system_site_packages")
     for path in dependency_inputs(repo, repo_dir):
         digest.update(str(path.relative_to(repo_dir)).encode())
         digest.update(path.read_bytes() if path.is_file() else b"<missing>")
     return f"{head} {digest.hexdigest()[:12]}"
+
+
+def venv_uses_system_site(venv: Path) -> bool:
+    """Read include-system-site-packages from a venv's pyvenv.cfg."""
+    try:
+        lines = (venv / "pyvenv.cfg").read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "include-system-site-packages":
+            return value.strip().lower() == "true"
+    return False
 
 
 def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path, force: bool = False) -> None:
@@ -360,14 +374,19 @@ def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path
     venv = repo_dir / ".venv"
     python = venv / "bin" / "python"
     created = not python.exists()
+    system_site = command("venv_system_site") if repo.system_site_packages else ()
     if created:
-        runner.run(("python3", "-m", "venv", str(venv)))
+        runner.run(command("venv_create", system_site=system_site, venv=venv))
+    elif venv_uses_system_site(venv) != repo.system_site_packages:
+        # Rerunning venv on an existing one only rewrites pyvenv.cfg; installed packages stay.
+        runner.log(f"{repo.name}: updating .venv system site packages to {repo.system_site_packages}.")
+        runner.run(command("venv_create", system_site=system_site, venv=venv))
     if created or force:
-        runner.run((str(python), "-m", "pip", "install", "--upgrade", "pip", "wheel"))
+        runner.run(command("pip_upgrade", python=python))
     for requirement in repo.requirements:
         req_path = repo_dir / requirement
         if req_path.exists():
-            runner.run((str(python), "-m", "pip", "install", "-r", str(req_path)))
+            runner.run(command("pip_install", python=python, requirements=req_path))
         else:
             runner.log(f"Missing requirements file for {repo.name}: {requirement}")
 
@@ -375,12 +394,12 @@ def install_python_requirements(runner: Runner, repo: Repository, repo_dir: Path
 def run_repo_setup_commands(runner: Runner, repo: Repository, repo_dir: Path) -> bool:
     """Run the repo's setup commands. Returns False if any had to be skipped."""
     complete = True
-    for command in repo.setup_commands:
-        if not has_command(command[0]):
-            runner.log(f"Skipping {repo.name} setup command: {command[0]} is not installed.")
+    for setup in repo.setup_commands:
+        if not has_command(setup[0]):
+            runner.log(f"Skipping {repo.name} setup command: {setup[0]} is not installed.")
             complete = False
             continue
-        runner.run(command, cwd=setup_command_cwd(repo, repo_dir, command))
+        runner.run(setup, cwd=setup_command_cwd(repo, repo_dir))
     return complete
 
 
@@ -484,7 +503,7 @@ def print_plan(
 ) -> None:
     log(f"Run mode: {mode.label} - {mode.description}")
     log(f"Workspace: {workspace}")
-    log("Target platform: Raspberry Pi OS 64-bit on Raspberry Pi 4 or newer.")
+    log(f"Target platform: {PLATFORM.description}")
     log("Repositories:")
     for repo in selected_repositories(mode.include_optional):
         marker = "heavy deps skipped" if repo.heavy and not mode.include_heavy else "heavy" if repo.heavy else "standard"
@@ -509,7 +528,7 @@ def print_plan(
     log("Project dependencies (rerun only when the repo changed):" if not mode.force_deps else "Project dependencies (always rerun):")
     for repo in selected_repositories(mode.include_optional):
         if (repo.requirements or repo.setup_commands) and (mode.include_heavy or not repo.heavy):
-            steps = [*repo.requirements, *(" ".join(command) for command in repo.setup_commands)]
+            steps = [*repo.requirements, *(" ".join(setup) for setup in repo.setup_commands)]
             log(f"  - {repo.name}: {', '.join(steps)}")
 
 
@@ -524,15 +543,15 @@ def run_line_menu(
         print("The Pi Academy Setup")
         print(f"Workspace: {workspace}")
         print(f"Run mode: {mode.label} - {mode.description}")
-        print("1. Install / update everything")
-        print("2. Download or update repositories")
-        print("3. Install editors")
-        print("4. Install dependencies")
-        print("5. Install optional + heavy projects")
-        print("6. Show install plan")
+        print("1. Download or update repositories (default)")
+        print("2. Install editors")
+        print("3. Install dependencies")
+        print("4. Install optional + heavy projects")
+        print("5. Show install plan")
+        print("6. Install / update everything")
         print(f"m. Change run mode ({', '.join(RUN_MODES)})")
         print("q. Quit")
-        choice = input("Choose an option: ").strip().lower()
+        choice = input("Choose an option [1]: ").strip().lower() or "1"
 
         if choice in {"q", "quit", "exit"}:
             return 0
@@ -544,30 +563,30 @@ def run_line_menu(
                 print(f"Unknown run mode: {name}")
             continue
         if choice == "1":
-            failed = install_everything(dry_run=dry_run, workspace=workspace, mode=mode)
-            return 1 if failed else 0
-        if choice == "2":
             failed = clone_or_update_repositories(
                 runner, workspace, include_optional=mode.include_optional, shallow=mode.shallow_clone
             )
             return 1 if failed else 0
-        if choice == "3":
+        if choice == "2":
             maybe_install_vscode_repo(runner)
             install_apt_packages(runner, EDITOR_APT_PACKAGES, refresh=mode.refresh_apt)
             return 0
-        if choice == "4":
+        if choice == "3":
             failed = install_dependencies(runner, workspace, dataclasses.replace(mode, editors=False))
             return 1 if failed else 0
-        if choice == "5":
+        if choice == "4":
             full = dataclasses.replace(mode, include_heavy=True, include_optional=True, editors=False)
             failed = clone_or_update_repositories(
                 runner, workspace, include_optional=True, shallow=full.shallow_clone
             )
             failed += install_dependencies(runner, workspace, full)
             return 1 if failed else 0
-        if choice == "6":
+        if choice == "5":
             print_plan(mode=mode, workspace=workspace)
             continue
+        if choice == "6":
+            failed = install_everything(dry_run=dry_run, workspace=workspace, mode=mode)
+            return 1 if failed else 0
 
         print(f"Unknown option: {choice}")
 
@@ -586,11 +605,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-heavy", action="store_true", help="Install large ML/Rust dependency sets.")
     parser.add_argument("--skip-heavy", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--include-optional", action="store_true", help="Download optional projects such as object detection.")
+    parser.add_argument("--include-editors", action="store_true", help="Install VS Code and kid-friendly editors, even in camp mode.")
     parser.add_argument("--skip-editors", action="store_true", help="Skip VS Code and kid-friendly editors.")
     args = parser.parse_args(argv)
 
     try:
-        mode = resolve_mode(args.mode, args.include_heavy, args.include_optional, args.skip_editors)
+        mode = resolve_mode(
+            args.mode, args.include_heavy, args.include_optional, args.skip_editors, args.include_editors
+        )
     except ValueError as error:
         parser.error(str(error))
     if args.skip_heavy:

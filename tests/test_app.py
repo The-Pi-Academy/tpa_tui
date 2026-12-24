@@ -7,7 +7,61 @@ from unittest.mock import patch
 from textual.worker import WorkerFailed, WorkerState
 
 from tpa_tui.app import TpaSetupApp
-from tpa_tui.catalog import RUN_MODES
+from tpa_tui.config import RUN_MODES
+
+
+class MenuOrderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repos_is_first_and_default_everything_is_last(self):
+        app = TpaSetupApp()
+        with patch("tpa_tui.app.clone_or_update_repositories", return_value=[]) as repos, patch(
+            "tpa_tui.app.install_everything", return_value=[]
+        ) as everything:
+            async with app.run_test() as pilot:
+                ids = [button.id for button in app.query("#actions Button")]
+                self.assertEqual(ids, ["repos", "editors", "deps", "optional", "plan", "all", "quit"])
+                self.assertEqual(app.focused.id, "repos")
+                await pilot.press("enter")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+        self.assertEqual(repos.call_count, 1)
+        self.assertEqual(everything.call_count, 0)
+
+    async def test_arrow_keys_move_between_buttons_and_wrap(self):
+        app = TpaSetupApp()
+        async with app.run_test() as pilot:
+            await pilot.press("down", "down")
+            self.assertEqual(app.focused.id, "deps")
+            await pilot.press("up")
+            self.assertEqual(app.focused.id, "editors")
+            await pilot.press("up", "up")
+            self.assertEqual(app.focused.id, "quit")
+            await pilot.press("down")
+            self.assertEqual(app.focused.id, "repos")
+
+    async def test_space_and_enter_run_the_selected_button(self):
+        app = TpaSetupApp()
+        lines = []
+        original = app.log_line
+
+        def capture(line):
+            lines.append(line)
+            original(line)
+
+        app.log_line = capture
+        with patch("tpa_tui.app.sudo_needed", return_value=False), patch(
+            "tpa_tui.app.install_everything", return_value=[]
+        ) as everything:
+            async with app.run_test() as pilot:
+                await pilot.press("up", "up")
+                self.assertEqual(app.focused.id, "all")
+                await pilot.press("space")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                self.assertEqual(everything.call_count, 1)
+                await pilot.press("up", "enter")
+                await pilot.pause()
+                self.assertEqual(app.focused.id, "plan")
+                self.assertIn("Repositories:", lines)
 
 
 class InstallWorkerTests(unittest.IsolatedAsyncioTestCase):
