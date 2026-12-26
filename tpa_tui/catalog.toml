@@ -12,7 +12,6 @@
 # else is reported as an error when the app starts.
 
 workspace = "thepiacademy"   # Folder created in the student's home directory.
-default_run_mode = "camp"
 
 [platform]
 name = "Raspberry Pi OS"
@@ -32,8 +31,7 @@ available = ["apt-cache", "show", "{package}"]                           # {pack
 architecture = ["dpkg", "--print-architecture"]
 
 # Project repositories
-git_clone = ["git", "clone", "{shallow}", "{url}", "{dest}"]             # {shallow} {url} {dest}
-git_shallow = ["--depth", "1"]    # Inserted as {shallow} in run modes with shallow_clone.
+git_clone = ["git", "clone", "--depth", "1", "{url}", "{dest}"]          # {url} {dest}; always shallow
 git_pull = ["git", "pull", "--ff-only"]
 git_head = ["git", "rev-parse", "HEAD"]
 
@@ -58,43 +56,19 @@ setup = [                                                                # {arch
   ["bash", "-lc", "echo 'deb [arch={arch} signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main' | sudo -n tee /etc/apt/sources.list.d/vscode.list >/dev/null"],
 ]
 
-# Run modes, in the order the TUI cycles through them.
-# Flags (all default to false, except editors which defaults to true):
-#   include_heavy    install large ML/Rust dependency sets
-#   include_optional download optional projects
-#   editors          install VS Code and the editors above
-#   refresh_apt      refresh package lists and upgrade every package
-#   shallow_clone    clone with git_shallow to save bandwidth
-#   force_deps       rerun pip/setup commands even if the repo is unchanged
-[run_modes.camp]
-label = "At Camp (minimal)"
-description = "Fastest: update repos, install only what is missing, skip editors and heavy projects."
-editors = false
-shallow_clone = true
-
-[run_modes.standard]
-label = "Standard"
-description = "Repos, editors, and standard dependencies; only installs what is missing or changed."
-
-[run_modes.home]
-label = "At Home (full)"
-description = "Refresh apt, upgrade packages, include heavy projects, rebuild all deps."
-include_heavy = true
-refresh_apt = true
-force_deps = true
-
 # Project repositories, cloned into the workspace in this order.
-# Fields: name, url, kind, description (required); requirements (pip files,
-# relative to the repo), apt_packages, setup_commands, setup_cwd (folder the
-# setup commands run in), system_site_packages (the repo's venv can import
-# Python packages installed with apt, such as python3-rpi.gpio), heavy,
-# optional (left out unless a mode includes it).
+# Fields: name, url, kind, description (required); camp (part of the camp
+# setup; every other project is installed on request), requirements (pip
+# files, relative to the repo), apt_packages, setup_commands, setup_cwd
+# (folder the setup commands run in), system_site_packages (the repo's venv
+# can import Python packages installed with apt, such as python3-rpi.gpio).
 
 [[repository]]
 name = "simple-website"
 url = "https://github.com/The-Pi-Academy/simple-website.git"
 kind = "HTML"
 description = "Beginner static website project."
+camp = true
 
 [[repository]]
 name = "pizza-delivery-game"
@@ -103,6 +77,7 @@ kind = "Python/Pygame"
 description = "Platform game teaching loops, events, movement, and collision."
 requirements = ["game/requirements.txt"]
 apt_packages = ["python3-venv", "python3-pip"]
+camp = true
 
 [[repository]]
 name = "sort-algo-visualizer"
@@ -120,7 +95,6 @@ apt_packages = [
 ]
 setup_commands = [["cargo", "fetch"]]
 setup_cwd = "rust"
-heavy = true
 
 [[repository]]
 name = "database-dashboard"
@@ -143,6 +117,7 @@ url = "https://github.com/The-Pi-Academy/turtle-race.git"
 kind = "Python/Turtle"
 description = "Python turtle race lessons and exercises."
 apt_packages = ["python3-tk"]
+camp = true
 
 [[repository]]
 name = "SenseHAT-dice"
@@ -180,5 +155,3 @@ kind = "Python/YOLO"
 description = "Optional Raspberry Pi 5 object detection station."
 requirements = ["requirements.txt"]
 apt_packages = ["python3-venv", "python3-pip", "python3-opencv"]
-heavy = true
-optional = true

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Any
@@ -20,8 +21,7 @@ COMMAND_PLACEHOLDERS: dict[str, frozenset[str]] = {
     "list_installed": frozenset({"packages"}),
     "available": frozenset({"package"}),
     "architecture": frozenset(),
-    "git_clone": frozenset({"shallow", "url", "dest"}),
-    "git_shallow": frozenset(),
+    "git_clone": frozenset({"url", "dest"}),
     "git_pull": frozenset(),
     "git_head": frozenset(),
     "venv_create": frozenset({"system_site", "venv"}),
@@ -31,7 +31,7 @@ COMMAND_PLACEHOLDERS: dict[str, frozenset[str]] = {
 }
 VSCODE_PLACEHOLDERS = frozenset({"arch"})
 # Argument lists inserted into other commands; these may be empty.
-OPTIONAL_ARG_COMMANDS = frozenset({"git_shallow", "venv_system_site"})
+OPTIONAL_ARG_COMMANDS = frozenset({"venv_system_site"})
 
 Command = tuple[str, ...]
 
@@ -53,26 +53,17 @@ class Repository:
     setup_cwd: str = ""
     # Let the repo's venv import Python packages installed with apt (for example RPi.GPIO).
     system_site_packages: bool = False
-    heavy: bool = False
-    optional: bool = False
+    # Part of the camp setup. Every other project is installed on request.
+    camp: bool = False
 
 
 @dataclass(frozen=True)
-class RunMode:
-    name: str
-    label: str
-    description: str
-    include_heavy: bool = False
-    include_optional: bool = False
+class Selection:
+    """One install: which projects, and whether to include their dependencies and the editors."""
+
+    repos: tuple[Repository, ...]
+    dependencies: bool = True
     editors: bool = True
-    # Refresh apt lists and reinstall every package, picking up upgrades.
-    # When False, apt only runs for packages that are not installed yet.
-    refresh_apt: bool = False
-    # Clone with --depth 1 to save bandwidth on shared networks.
-    shallow_clone: bool = False
-    # Re-run pip/setup commands even when a repo has not changed since the
-    # last successful dependency setup.
-    force_deps: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,13 +84,11 @@ class VSCode:
 @dataclass(frozen=True)
 class Catalog:
     workspace: str
-    default_run_mode: str
     platform: Platform
     commands: dict[str, Command]
     base_packages: tuple[str, ...]
     editor_packages: tuple[str, ...]
     vscode: VSCode
-    run_modes: dict[str, RunMode]
     repositories: tuple[Repository, ...]
 
 
@@ -203,37 +192,13 @@ def _vscode(data: dict[str, Any]) -> VSCode:
     )
 
 
-RUN_MODE_FLAGS = ("include_heavy", "include_optional", "editors", "refresh_apt", "shallow_clone", "force_deps")
-
-
-def _run_modes(data: dict[str, Any]) -> dict[str, RunMode]:
-    table = _table(data, "run_modes", "catalog")
-    if not table:
-        raise CatalogError("[run_modes]: define at least one run mode.")
-    modes: dict[str, RunMode] = {}
-    for name, entry in table.items():
-        where = f"[run_modes.{name}]"
-        if not isinstance(entry, dict):
-            raise CatalogError(f"{where}: expected a table.")
-        _check_keys(entry, where, {"label", "description"}, set(RUN_MODE_FLAGS))
-        flags = {flag: _bool(entry[flag], f"{where} {flag}") for flag in RUN_MODE_FLAGS if flag in entry}
-        modes[name] = RunMode(
-            name=name,
-            label=_string(entry["label"], f"{where} label"),
-            description=_string(entry["description"], f"{where} description"),
-            **flags,
-        )
-    return modes
-
-
 REPOSITORY_OPTIONAL_KEYS = {
     "requirements",
     "apt_packages",
     "setup_commands",
     "setup_cwd",
     "system_site_packages",
-    "heavy",
-    "optional",
+    "camp",
 }
 
 
@@ -265,10 +230,11 @@ def _repositories(data: dict[str, Any]) -> tuple[Repository, ...]:
                 system_site_packages=_bool(
                     entry.get("system_site_packages", False), f"{where} system_site_packages"
                 ),
-                heavy=_bool(entry.get("heavy", False), f"{where} heavy"),
-                optional=_bool(entry.get("optional", False), f"{where} optional"),
+                camp=_bool(entry.get("camp", False), f"{where} camp"),
             )
         )
+    if not any(repo.camp for repo in repos):
+        raise CatalogError("[[repository]]: mark at least one project with camp = true.")
     return tuple(repos)
 
 
@@ -281,23 +247,17 @@ def parse_catalog(text: str, source: str = CATALOG_FILE) -> Catalog:
         _check_keys(
             data,
             "top level",
-            {"workspace", "default_run_mode", "platform", "commands", "packages", "vscode", "run_modes", "repository"},
+            {"workspace", "platform", "commands", "packages", "vscode", "repository"},
         )
         packages = _table(data, "packages", source)
         _check_keys(packages, "[packages]", {"base", "editors"})
-        run_modes = _run_modes(data)
-        default_run_mode = _string(data["default_run_mode"], "default_run_mode")
-        if default_run_mode not in run_modes:
-            raise CatalogError(f"default_run_mode {default_run_mode!r} is not one of: {', '.join(run_modes)}.")
         return Catalog(
             workspace=_string(data["workspace"], "workspace"),
-            default_run_mode=default_run_mode,
             platform=_platform(data),
             commands=_command_table(data),
             base_packages=_strings(packages["base"], "packages.base"),
             editor_packages=_strings(packages["editors"], "packages.editors"),
             vscode=_vscode(data),
-            run_modes=run_modes,
             repositories=_repositories(data),
         )
     except CatalogError as error:
@@ -312,15 +272,25 @@ def load_catalog() -> Catalog:
 CATALOG = load_catalog()
 
 WORKSPACE_NAME = CATALOG.workspace
-DEFAULT_RUN_MODE = CATALOG.default_run_mode
 PLATFORM = CATALOG.platform
 VSCODE = CATALOG.vscode
-RUN_MODES = CATALOG.run_modes
 BASE_APT_PACKAGES = CATALOG.base_packages
 EDITOR_APT_PACKAGES = CATALOG.editor_packages
-REPOSITORIES = tuple(repo for repo in CATALOG.repositories if not repo.optional)
-OPTIONAL_REPOSITORIES = tuple(repo for repo in CATALOG.repositories if repo.optional)
-ALL_REPOSITORIES = REPOSITORIES + OPTIONAL_REPOSITORIES
+REPOSITORIES = CATALOG.repositories
+CAMP_REPOSITORIES = tuple(repo for repo in REPOSITORIES if repo.camp)
+OTHER_REPOSITORIES = tuple(repo for repo in REPOSITORIES if not repo.camp)
+
+
+def find_repositories(names: Iterable[str]) -> tuple[Repository, ...]:
+    """Look up projects by name, ignoring case. Raises ValueError listing the valid names."""
+    by_name = {repo.name.lower(): repo for repo in REPOSITORIES}
+    found: dict[str, Repository] = {}
+    for name in names:
+        repo = by_name.get(name.lower())
+        if repo is None:
+            raise ValueError(f"Unknown project {name!r}; choose from {', '.join(repo.name for repo in REPOSITORIES)}.")
+        found[repo.name] = repo
+    return tuple(found.values())
 
 
 def command(name: str, **values: Any) -> Command:

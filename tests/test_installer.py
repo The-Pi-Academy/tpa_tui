@@ -1,5 +1,4 @@
 import contextlib
-import dataclasses
 import io
 import subprocess
 import tempfile
@@ -7,8 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import dataclasses
+
 from tpa_tui import installer
-from tpa_tui.config import RUN_MODES, Repository
+from tpa_tui.config import CAMP_REPOSITORIES, OTHER_REPOSITORIES, Repository, Selection
 
 
 class RecordingRunner(installer.Runner):
@@ -42,63 +43,36 @@ class RecordingRunner(installer.Runner):
         return 0
 
 
-class ResolveModeTests(unittest.TestCase):
-    def test_default_is_camp(self):
-        with patch.dict("os.environ", clear=True):
-            self.assertEqual(installer.resolve_mode().name, "camp")
+class SelectionTests(unittest.TestCase):
+    def test_camp_selection_is_the_camp_projects_with_everything_on(self):
+        selection = installer.camp_selection()
+        self.assertEqual(selection.repos, CAMP_REPOSITORIES)
+        self.assertEqual([repo.name for repo in selection.repos], ["simple-website", "pizza-delivery-game", "turtle-race"])
+        self.assertTrue(selection.dependencies)
+        self.assertTrue(selection.editors)
 
-    def test_env_var_selects_mode(self):
-        with patch.dict("os.environ", {"TPA_MODE": "camp"}):
-            self.assertEqual(installer.resolve_mode().name, "camp")
+    def test_camp_selection_can_skip_dependencies_and_editors(self):
+        selection = installer.camp_selection(dependencies=False, editors=False)
+        self.assertFalse(selection.dependencies)
+        self.assertFalse(selection.editors)
 
-    def test_flags_override_preset(self):
-        mode = installer.resolve_mode("camp", include_heavy=True)
-        self.assertTrue(mode.include_heavy)
-        self.assertTrue(mode.shallow_clone)
+    def test_projects_are_found_by_name_ignoring_case(self):
+        found = installer.find_repositories(["sensehat-DICE", "database-dashboard", "sensehat-dice"])
+        self.assertEqual([repo.name for repo in found], ["SenseHAT-dice", "database-dashboard"])
 
-    def test_unknown_mode(self):
+    def test_unknown_project_lists_the_valid_names(self):
+        with self.assertRaises(ValueError) as caught:
+            installer.find_repositories(["beach"])
+        self.assertIn("'beach'", str(caught.exception))
+        self.assertIn("database-dashboard", str(caught.exception))
+
+    def test_project_choices_accept_numbers_and_names(self):
+        chosen = installer.parse_project_choices("1, 3 less-simple-website")
+        self.assertEqual(chosen, (OTHER_REPOSITORIES[0], OTHER_REPOSITORIES[2], installer.find_repositories(["less-simple-website"])[0]))
+
+    def test_project_number_out_of_range(self):
         with self.assertRaises(ValueError):
-            installer.resolve_mode("beach")
-
-    def test_include_editors_keeps_the_rest_of_camp(self):
-        camp = installer.resolve_mode("camp")
-        mode = installer.resolve_mode("camp", include_editors=True)
-        self.assertFalse(camp.editors)
-        self.assertTrue(mode.editors)
-        self.assertEqual(dataclasses.replace(mode, editors=False), camp)
-
-    def test_include_and_skip_editors_conflict(self):
-        with self.assertRaises(ValueError):
-            installer.resolve_mode("camp", skip_editors=True, include_editors=True)
-
-
-class CommandLineTests(unittest.TestCase):
-    def run_main(self, *argv):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            code = installer.main(list(argv))
-        return code, output.getvalue().splitlines()
-
-    def test_camp_plan_with_include_editors_lists_editors(self):
-        code, lines = self.run_main("plan", "--mode", "camp", "--include-editors")
-        self.assertEqual(code, 0)
-        self.assertNotIn("Editors: skipped in this mode.", lines)
-        self.assertIn("thonny", " ".join(lines))
-        self.assertIn("  - sort-algo-visualizer (C++/Rust, heavy deps skipped)", lines)
-
-    def test_camp_all_with_include_editors_installs_editors_with_shallow_clones(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "apt_available", return_value=True), patch.object(
-            installer, "installed_apt_packages", return_value=set()
-        ), patch.object(installer, "apt_package_available", return_value=True):
-            code, lines = self.run_main("all", "--mode", "camp", "--include-editors", "--dry-run", "--workspace", tmp)
-        self.assertEqual(code, 0)
-        self.assertTrue(any(line.startswith("$ sudo apt-get install -y code thonny geany mousepad nano") for line in lines))
-        self.assertTrue(any("git clone --depth 1" in line for line in lines))
-
-    def test_include_and_skip_editors_together_is_an_error(self):
-        with patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
-            installer.main(["plan", "--include-editors", "--skip-editors"])
-        self.assertEqual(caught.exception.code, 2)
+            installer.parse_project_choices(str(len(OTHER_REPOSITORIES) + 1))
 
 
 @patch("tpa_tui.installer.apt_available", return_value=True)
@@ -124,13 +98,34 @@ class AptTests(unittest.TestCase):
             ],
         )
 
-    def test_refresh_installs_everything(self, *_):
+    def test_skipping_dependencies_and_editors_runs_no_apt(self, *_):
         runner = RecordingRunner()
-        with patch("tpa_tui.installer.installed_apt_packages", return_value={"git", "curl"}):
-            installer.install_apt_packages(runner, ("git", "curl"), refresh=True)
+        with patch("tpa_tui.installer.installed_apt_packages", return_value=set()):
+            installer.install_system_packages(runner, installer.camp_selection(dependencies=False, editors=False))
+        self.assertEqual(runner.commands, [])
+
+    def test_dependencies_without_editors_installs_project_packages_only(self, *_):
+        runner = RecordingRunner()
+        selection = Selection(installer.find_repositories(["database-dashboard"]), dependencies=True, editors=False)
+        with patch("tpa_tui.installer.installed_apt_packages", return_value=set()):
+            installer.install_system_packages(runner, selection)
+        install = [command for command in runner.commands if command[:4] == ("sudo", "apt-get", "install", "-y")]
+        self.assertEqual(len(install), 1)
+        self.assertIn("openjdk-17-jdk", install[0])
+        self.assertIn("maven", install[0])
+        self.assertNotIn("thonny", install[0])
+
+    def test_editors_without_dependencies_installs_only_the_editors(self, *_):
+        runner = RecordingRunner()
+        selection = Selection(installer.find_repositories(["database-dashboard"]), dependencies=False, editors=True)
+        with patch("tpa_tui.installer.installed_apt_packages", return_value=set()):
+            installer.install_system_packages(runner, selection)
         self.assertEqual(
             runner.commands,
-            [("sudo", "apt-get", "update"), ("sudo", "apt-get", "install", "-y", "git", "curl")],
+            [
+                ("sudo", "apt-get", "update"),
+                ("sudo", "apt-get", "install", "-y", "code", "thonny", "geany", "mousepad", "nano"),
+            ],
         )
 
 
@@ -163,12 +158,6 @@ class RepoTests(unittest.TestCase):
         (self.repo_dir / "README").write_text("changed")
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "change", cwd=self.repo_dir)
         installer.install_repo_dependencies(runner, self.repo, self.repo_dir)
-        self.assertEqual(runner.commands, [("true",), ("true",)])
-
-    def test_force_always_reruns(self):
-        runner = RecordingRunner()
-        installer.install_repo_dependencies(runner, self.repo, self.repo_dir)
-        installer.install_repo_dependencies(runner, self.repo, self.repo_dir, force=True)
         self.assertEqual(runner.commands, [("true",), ("true",)])
 
     def test_failed_setup_is_retried(self):
@@ -255,6 +244,20 @@ class RepoTests(unittest.TestCase):
         installer.install_repo_dependencies(runner, repo, self.repo_dir)
         self.assertEqual(runner.commands, [])
 
+    def test_clones_are_always_shallow_and_existing_projects_are_pulled(self):
+        repos = (
+            Repository("demo", "unused", "", ""),
+            Repository("fresh", "https://example.invalid/fresh.git", "", ""),
+        )
+        runner = RecordingRunner()
+        failed = installer.clone_or_update_repositories(runner, repos, self.workspace)
+        self.assertEqual(failed, [])
+        self.assertIn(("git", "pull", "--ff-only"), runner.commands)
+        self.assertIn(
+            ("git", "clone", "--depth", "1", "https://example.invalid/fresh.git", str(self.workspace / "fresh")),
+            runner.commands,
+        )
+
     def test_one_failing_repo_does_not_stop_the_rest(self):
         repos = (
             Repository("demo", "unused", "", ""),
@@ -262,50 +265,191 @@ class RepoTests(unittest.TestCase):
             Repository("fresh", "https://example.invalid/fresh.git", "", ""),
         )
         runner = RecordingRunner(fail={"broken"})
-        with patch("tpa_tui.installer.selected_repositories", return_value=repos):
-            failed = installer.clone_or_update_repositories(runner, self.workspace, shallow=True)
+        failed = installer.clone_or_update_repositories(runner, repos, self.workspace)
         self.assertEqual(failed, ["broken"])
         self.assertIn(
             ("git", "clone", "--depth", "1", "https://example.invalid/fresh.git", str(self.workspace / "fresh")),
             runner.commands,
         )
 
-
-class LineMenuTests(unittest.TestCase):
-    def run_menu(self, answer):
-        with patch("builtins.input", return_value=answer), patch("builtins.print") as printed, patch(
-            "tpa_tui.installer.clone_or_update_repositories", return_value=[]
-        ) as repos, patch("tpa_tui.installer.install_everything", return_value=[]) as everything:
-            installer.run_line_menu(dry_run=True)
-        options = [call.args[0] for call in printed.call_args_list if call.args and call.args[0][:2] in {"1.", "6."}]
-        return repos, everything, options
-
-    def test_empty_answer_downloads_repositories(self):
-        repos, everything, options = self.run_menu("")
-        self.assertEqual(repos.call_count, 1)
-        self.assertEqual(everything.call_count, 0)
-        self.assertEqual(options, ["1. Download or update repositories (default)", "6. Install / update everything"])
-
-    def test_install_everything_is_option_6(self):
-        repos, everything, _ = self.run_menu("6")
-        self.assertEqual((repos.call_count, everything.call_count), (0, 1))
+    def test_only_selected_projects_get_dependency_setup(self):
+        other = Repository("other", "unused", "", "", setup_commands=(("true",),))
+        (self.workspace / "other").mkdir()
+        runner = RecordingRunner()
+        failed = installer.install_project_dependencies(runner, (other,), self.workspace)
+        self.assertEqual(failed, [])
+        self.assertEqual(runner.commands, [("true",)])
+        # A selected project that is not downloaded is skipped with a message.
+        missing = Repository("missing", "unused", "", "", setup_commands=(("true",),))
+        runner = RecordingRunner()
+        installer.install_project_dependencies(runner, (missing,), self.workspace)
+        self.assertEqual(runner.commands, [])
+        self.assertIn("Skipping dependency setup for missing: repository is not downloaded yet.", runner.lines)
 
 
 class PlanTests(unittest.TestCase):
-    def test_camp_plan_skips_editors_and_heavy(self):
+    def plan(self, selection=None):
         lines = []
-        installer.print_plan(mode=RUN_MODES["camp"], log=lines.append)
-        self.assertIn("Editors: skipped in this mode.", lines)
-        self.assertNotIn("code", " ".join(lines))
-        self.assertIn("  - sort-algo-visualizer (C++/Rust, heavy deps skipped)", lines)
+        installer.print_plan(selection, log=lines.append)
+        return lines
 
-    def test_dry_run_everything_runs_without_changes(self):
+    def test_default_plan_is_the_camp_setup(self):
+        lines = self.plan()
+        self.assertIn("  - simple-website (HTML)", lines)
+        self.assertIn("  - turtle-race (Python/Turtle)", lines)
+        self.assertNotIn("  - database-dashboard (Java/Maven)", lines)
+        self.assertIn("  - pizza-delivery-game: game/requirements.txt", lines)
+        self.assertTrue(any(line.startswith("Editors (only missing ones are installed): code,") for line in lines))
+
+    def test_plan_for_chosen_projects_without_dependencies_or_editors(self):
+        selection = Selection(installer.find_repositories(["database-dashboard"]), dependencies=False, editors=False)
+        lines = self.plan(selection)
+        self.assertIn("  - database-dashboard (Java/Maven)", lines)
+        self.assertIn("Dependencies: skipped.", lines)
+        self.assertIn("Editors: skipped.", lines)
+        self.assertFalse(any(line.startswith("Apt packages") for line in lines))
+
+    def test_dry_run_install_changes_nothing(self):
         lines = []
         with tempfile.TemporaryDirectory() as tmp, patch("tpa_tui.installer.apt_available", return_value=False):
-            failed = installer.install_everything(dry_run=True, workspace=Path(tmp), mode=RUN_MODES["home"], log=lines.append)
+            failed = installer.install_selection(installer.camp_selection(), dry_run=True, workspace=Path(tmp), log=lines.append)
             self.assertEqual(failed, [])
-            self.assertTrue(any("git clone" in line for line in lines))
+            self.assertEqual(len([line for line in lines if "git clone" in line]), 3)
+            self.assertFalse(any((Path(tmp) / repo.name).exists() for repo in CAMP_REPOSITORIES))
             self.assertTrue(lines[-1].startswith("Finished in"))
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = installer.main(list(argv))
+        return code, output.getvalue().splitlines()
+
+    def fails_to_parse(self, *argv):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(SystemExit) as caught:
+            installer.main(list(argv))
+        self.assertEqual(caught.exception.code, 2)
+        return stderr.getvalue()
+
+    def dry_run_camp(self, *argv):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "apt_available", return_value=True), patch.object(
+            installer, "installed_apt_packages", return_value=set()
+        ), patch.object(installer, "apt_package_available", return_value=True), patch.object(
+            installer, "authenticate_sudo", side_effect=AssertionError("a dry run must not ask for sudo")
+        ):
+            return self.run_main(*argv, "--dry-run", "--workspace", tmp)
+
+    def test_plan_defaults_to_the_camp_setup(self):
+        code, lines = self.run_main("plan")
+        self.assertEqual(code, 0)
+        self.assertIn("  - simple-website (HTML)", lines)
+        self.assertNotIn("  - gpio-buttons (Python/GPIO)", lines)
+
+    def test_plan_for_named_projects_honours_the_skip_flags(self):
+        code, lines = self.run_main("plan", "database-dashboard", "--skip-editors")
+        self.assertEqual(code, 0)
+        self.assertIn("  - database-dashboard (Java/Maven)", lines)
+        self.assertIn("Editors: skipped.", lines)
+        self.assertIn("  - database-dashboard: mvn -q dependency:go-offline", lines)
+
+    def test_skip_deps_plan_has_no_apt_packages(self):
+        _, lines = self.run_main("plan", "--skip-deps")
+        self.assertIn("Dependencies: skipped.", lines)
+        self.assertFalse(any(line.startswith("Apt packages") for line in lines))
+        self.assertTrue(any(line.startswith("Editors (only missing") for line in lines))
+
+    def test_list_shows_camp_and_other_projects(self):
+        code, lines = self.run_main("list")
+        text = "\n".join(lines)
+        self.assertEqual(code, 0)
+        self.assertLess(text.index("turtle-race"), text.index("Other projects"))
+        self.assertGreater(text.index("database-dashboard"), text.index("Other projects"))
+
+    def test_camp_installs_camp_projects_dependencies_and_editors_with_shallow_clones(self):
+        code, lines = self.dry_run_camp("camp")
+        self.assertEqual(code, 0)
+        clones = [line for line in lines if "git clone" in line]
+        self.assertEqual(len(clones), 3)
+        self.assertTrue(all("--depth 1" in line for line in clones))
+        self.assertTrue(any(line.startswith("$ sudo apt-get install -y code thonny geany mousepad nano") for line in lines))
+        self.assertTrue(any("python3-tk" in line for line in lines if line.startswith("$ sudo apt-get install")))
+        self.assertFalse(any("openjdk" in line for line in lines))
+
+    def test_no_action_means_camp(self):
+        _, lines = self.dry_run_camp()
+        self.assertEqual(len([line for line in lines if "git clone" in line]), 3)
+
+    def test_install_named_projects_without_dependencies_or_editors_only_clones(self):
+        code, lines = self.dry_run_camp("install", "digital-kiosk", "gpio-buttons", "--skip-deps", "--skip-editors")
+        self.assertEqual(code, 0)
+        self.assertEqual(len([line for line in lines if "git clone" in line]), 2)
+        self.assertFalse(any("apt-get" in line for line in lines))
+
+    def test_install_named_projects_installs_their_packages(self):
+        _, lines = self.dry_run_camp("install", "database-dashboard", "--skip-editors")
+        self.assertTrue(any("openjdk-17-jdk" in line and "maven" in line for line in lines))
+        self.assertFalse(any("thonny" in line for line in lines))
+
+    def test_install_needs_a_project(self):
+        self.assertIn("at least one project", self.fails_to_parse("install"))
+
+    def test_unknown_project_is_an_error_listing_choices(self):
+        message = self.fails_to_parse("install", "beach")
+        self.assertIn("Unknown project 'beach'", message)
+        self.assertIn("database-dashboard", message)
+
+    def test_camp_does_not_take_project_names(self):
+        self.assertIn("does not take project names", self.fails_to_parse("camp", "digital-kiosk"))
+
+    def test_old_mode_options_are_gone(self):
+        self.fails_to_parse("camp", "--mode", "camp")
+        self.fails_to_parse("camp", "--include-editors")
+
+
+class LineMenuTests(unittest.TestCase):
+    def run_menu(self, *answers):
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=list(answers)), contextlib.redirect_stdout(output), patch(
+            "tpa_tui.installer.install_selection", return_value=[]
+        ) as install:
+            code = installer.run_line_menu(dry_run=True)
+        return code, install, output.getvalue()
+
+    def test_empty_answer_runs_the_camp_setup(self):
+        code, install, output = self.run_menu("")
+        self.assertEqual(code, 0)
+        selection = install.call_args.args[0]
+        self.assertEqual(selection.repos, CAMP_REPOSITORIES)
+        self.assertTrue(selection.dependencies and selection.editors)
+        self.assertIn("1. At camp setup: simple-website, pizza-delivery-game, turtle-race (default)", output)
+
+    def test_toggling_dependencies_and_editors_applies_to_the_install(self):
+        _, install, output = self.run_menu("d", "e", "")
+        selection = install.call_args.args[0]
+        self.assertFalse(selection.dependencies)
+        self.assertFalse(selection.editors)
+        self.assertIn("Install dependencies: no    Install editors: no", output)
+
+    def test_other_projects_can_be_chosen_by_number_and_name(self):
+        _, install, _ = self.run_menu("2", "1, 3 less-simple-website")
+        names = [repo.name for repo in install.call_args.args[0].repos]
+        self.assertEqual(names, ["sort-algo-visualizer", "digital-kiosk", "less-simple-website"])
+
+    def test_bad_project_choice_installs_nothing_and_returns_to_the_menu(self):
+        code, install, output = self.run_menu("2", "beach", "q")
+        self.assertEqual(code, 0)
+        self.assertEqual(install.call_count, 0)
+        self.assertIn("Unknown project 'beach'", output)
+
+    def test_blank_project_choice_goes_back(self):
+        _, install, _ = self.run_menu("2", "", "q")
+        self.assertEqual(install.call_count, 0)
+
+    def test_plan_option_does_not_install(self):
+        _, install, output = self.run_menu("3", "q")
+        self.assertEqual(install.call_count, 0)
+        self.assertIn("simple-website (HTML)", output)
 
 
 if __name__ == "__main__":
