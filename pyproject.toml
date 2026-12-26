@@ -14,7 +14,7 @@ dependencies = [
 
 [project.scripts]
 tpa-tui = "tpa_tui.app:main"
-tpa-setup = "tkpa_tui.installer:main"
+tpa-setup = "tpa_tui.installer:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["tpa_tui"]

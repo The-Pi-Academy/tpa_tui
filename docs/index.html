@@ -84,16 +84,19 @@
       <pre><code>wget https://github.com/The-Pi-Academy/tpa_tui/releases/latest/download/tpa.pyz</code></pre>
 
       <h3>2. Run it</h3>
-      <p><strong>Interactive setup:</strong> pick options with the arrow keys and run them with Enter or Space.</p>
+      <p><strong>Interactive setup:</strong> move with the arrow keys and check things with Enter or Space. The three camp projects start out checked, so pressing Enter on Go runs the camp setup. Check other projects to add them, and uncheck dependencies or editors to skip them.</p>
       <pre><code>python3 tpa.pyz</code></pre>
-      <p><strong>Camp setup (recommended for camps):</strong> downloads or updates the camp projects, installs the editors, and sets up standard dependencies in one command. It asks for the sudo password once.</p>
-      <pre><code>python3 tpa.pyz all --mode camp --include-editors</code></pre>
-      <p>Replace <code>all</code> with <code>plan</code> to preview without changing anything. Prefer curl? <code>curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | bash</code> still works.</p>
+      <p><strong>Camp setup (recommended for camps):</strong> downloads or updates simple-website, pizza-delivery-game, and turtle-race, installs the editors, and sets up their dependencies in one command. It asks for the sudo password once.</p>
+      <pre><code>python3 tpa.pyz camp</code></pre>
+      <p><strong>Other projects:</strong> see the names with <code>list</code>, then install the ones you want.</p>
+      <pre><code>python3 tpa.pyz list
+python3 tpa.pyz install database-dashboard digital-kiosk</code></pre>
+      <p>Add <code>--skip-deps</code> or <code>--skip-editors</code> to leave out dependencies or editors. Replace <code>camp</code> or <code>install</code> with <code>plan</code> to preview without changing anything. Prefer curl? <code>curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | bash</code> still works.</p>
 
       <div class="grid">
         <div class="item">
           <strong>Repositories</strong>
-          <p>Projects are cloned into <code>~/thepiacademy</code>. The setup tool itself lives in <code>~/thepiacademy/tpa_tui</code>.</p>
+          <p>Projects are cloned into <code>~/thepiacademy</code> as shallow clones, and updated with <code>git pull</code> when they are already there.</p>
         </div>
         <div class="item">
           <strong>Editors</strong>
@@ -101,11 +104,11 @@
         </div>
         <div class="item">
           <strong>Dependencies</strong>
-          <p>Uses apt, Python virtual environments, Maven, and project-specific setup commands based on each standard repository.</p>
+          <p>Uses apt (only missing packages), Python virtual environments, Maven, and project-specific setup commands.</p>
         </div>
         <div class="item">
-          <strong>Optional ML</strong>
-          <p>The object detection demo is left out by default. Add it later from the TUI or with <code>--include-optional --include-heavy</code>.</p>
+          <strong>Other projects</strong>
+          <p>Every other project, including the object detection demo, is installed on request from the TUI or with <code>install PROJECT</code>.</p>
         </div>
       </div>
     </main>

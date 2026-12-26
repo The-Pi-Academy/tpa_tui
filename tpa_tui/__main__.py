@@ -1,6 +1,6 @@
 import sys
 
-INSTALLER_ACTIONS = {"all", "repos", "deps", "plan", "menu"}
+INSTALLER_ACTIONS = {"camp", "install", "plan", "list", "menu"}
 
 
 def run(argv: list[str] | None = None) -> int:

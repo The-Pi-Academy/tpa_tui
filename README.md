@@ -3,12 +3,11 @@
 A terminal setup app for The Pi Academy coding camp machines running
 Raspberry Pi OS 64-bit on Raspberry Pi 4s, with room for Raspberry Pi 5s later.
 
-The installer downloads every public repository in the `The-Pi-Academy`
-organization into `~/thepiacademy`, excluding this repository, which is stored
-at `~/thepiacademy/tpa_tui`. It can also install VS Code, beginner-friendly
-editors, and the standard system/Python/Java dependencies used by the projects.
-The object detection demo is available as an optional install instead of a
-default student-machine download.
+The **camp setup** downloads the three camp projects (`simple-website`,
+`pizza-delivery-game`, and `turtle-race`) into `~/thepiacademy`, installs their
+dependencies, and installs VS Code and beginner-friendly editors. Every other
+project in the `The-Pi-Academy` organization can be installed on request, one
+or several at a time.
 
 ## Quick Start
 
@@ -26,30 +25,44 @@ wget https://github.com/The-Pi-Academy/tpa_tui/releases/latest/download/tpa.pyz
 
 ### 2. Run it
 
-**Interactive setup (TUI):** pick options with the arrow keys and run them
-with Enter or Space.
+**Interactive setup (TUI):** move with the up/down arrow keys and check or
+uncheck things with Enter or Space. Two options at the top turn dependencies and
+editors on or off. Below them is every project; the three camp projects start
+out checked. Check any others you want, then choose **Go** to install the
+checked projects. **Go** has focus when the app starts, so pressing Enter right
+away runs the camp setup. Shortcuts: `g` go, `p` plan, `q` quit.
 
 ```bash
 python3 tpa.pyz
 ```
 
 **Camp setup (recommended for camps):** one command that downloads or
-updates the camp projects, installs the editors, and sets up standard
+updates the camp projects, installs the editors, and sets up the
 dependencies. It asks for the sudo password once at the start.
 
 ```bash
-python3 tpa.pyz all --mode camp --include-editors
+python3 tpa.pyz camp
 ```
 
-Add `--include-heavy` for the sort-algo-visualizer Rust/SDL setup. Preview
-any command without changing the machine by replacing `all` with `plan`:
+**Other projects:** list the names, then install the ones you want.
 
 ```bash
-python3 tpa.pyz plan --mode camp --include-editors
+python3 tpa.pyz list
+python3 tpa.pyz install database-dashboard digital-kiosk
+```
+
+Add `--skip-deps` to skip apt packages, virtual environments, and the
+Maven/Cargo downloads, and `--skip-editors` to skip VS Code and the other
+editors. They work with `camp` and `install`. Preview any command without
+changing the machine by replacing `camp` or `install` with `plan`:
+
+```bash
+python3 tpa.pyz plan
+python3 tpa.pyz plan database-dashboard --skip-editors
 ```
 
 The `tpa.pyz` command line accepts the same actions as `tpa-setup`
-(`all`, `repos`, `deps`, `plan`, `menu`).
+(`camp`, `install`, `plan`, `list`, `menu`).
 
 The older script installer (needs `curl`, creates a venv) still works:
 
@@ -78,7 +91,7 @@ Preview the install plan without changing the machine:
 
 ```bash
 tpa-setup plan
-tpa-setup all --dry-run
+tpa-setup camp --dry-run
 ```
 
 If a remote terminal renders the TUI but does not pass key presses through,
@@ -96,38 +109,28 @@ curl -fsSLo /tmp/tpa-install.sh https://raw.githubusercontent.com/The-Pi-Academy
 TPA_SETUP_MODE=menu bash /tmp/tpa-install.sh
 ```
 
-## Run modes
+## What gets installed
 
-The setup tool has three presets. Pick one with `TPA_MODE`, `--mode`, or press
-`m` in the TUI (or `m` in the line-mode menu). The default is `camp`, the
-thinnest setup; everything beyond it is opt-in.
+Every install, from the camp setup or from a list of chosen projects, works the
+same way:
 
-| Mode | Use it when | What it does |
-| --- | --- | --- |
-| `camp` (default) | At a live camp on shared Wi-Fi | Updates repos (shallow clones), installs only missing apt packages, skips editors and heavy/optional projects. |
-| `standard` | General setup, including editors | Repos, editors, and standard dependencies; only installs what is missing or changed. |
-| `home` | On a good connection with time to spare | Refreshes apt and upgrades packages, includes heavy projects, and rebuilds every project's dependencies. |
+1. **Editors** (unless skipped): VS Code, Thonny, Geany, Mousepad, and Nano.
+2. **Dependencies** (unless skipped): the base apt packages and the apt packages
+   each chosen project needs.
+3. **Projects:** shallow clones (`--depth 1`) of new projects, and `git pull`
+   for projects that are already downloaded.
+4. **Project dependencies** (unless skipped): Python virtual environments with
+   pip packages, and the Maven or Cargo downloads some projects need.
 
-```bash
-curl -fsSL https://the-pi-academy.github.io/tpa_tui/install.sh | TPA_MODE=camp bash
-tpa-setup all --mode camp
-tpa-setup plan --mode home
-```
-
-`--include-heavy`, `--include-optional`, `--include-editors`, and
-`--skip-editors` apply on top of the chosen mode. For example,
-`--mode camp --include-editors` keeps camp's shallow clones and
-missing-only installs but adds the editors. Optional projects such as
-`object_detection_demo` are never part of a mode; install them with the
-"Install Optional + Heavy Projects" action (option 4 in the line-mode menu) or
-`--include-optional --include-heavy`.
-
-In every mode, a repeat run is cheap: `apt-get update` only runs when a package
-is actually missing (or in `home` mode), repositories update in parallel, and a
-project's pip/Maven/Cargo setup is skipped when the repo has not changed since
-its last successful setup (tracked in `.git/tpa-setup-deps`). A repository that
-fails to update, for example because of local edits, is reported at the end
+Apt only installs packages that are missing, and `apt-get update` only runs when
+something is missing. A repeat run is cheap: repositories update in parallel, and
+a project's pip/Maven/Cargo setup is skipped when the project has not changed
+since its last successful setup (tracked in `.git/tpa-setup-deps`). A project
+that fails to update, for example because of local edits, is reported at the end
 instead of stopping the whole run.
+
+The projects, packages, and commands live in `tpa_tui/catalog.toml`. A project
+with `camp = true` is part of the camp setup; the rest are installed on request.
 
 ## GitHub Pages
 
@@ -139,9 +142,8 @@ repository to publish from the `main` branch and the `/docs` folder.
 - The default workspace is `~/thepiacademy`.
 - Default installs target Raspberry Pi OS 64-bit.
 - Python dependencies are installed into a `.venv` inside each project repo.
-- Heavier dependency sets are opt-in from the CLI with `--include-heavy`.
-- Optional projects such as `object_detection_demo` are opt-in with
-  `--include-optional`; combine both flags for the full object-detection setup.
+- `object_detection_demo` is meant for a Raspberry Pi 5; install it by name
+  when you need it.
 - Hardware-specific projects still require the matching Raspberry Pi hardware
   such as GPIO wiring or Sense HAT.
 
@@ -157,7 +159,7 @@ the installation, including package installation and repository updates):
 
 ```bash
 set -o pipefail
-~/thepiacademy/tpa_tui/.venv/bin/tpa-setup all 2>&1 | tee ~/thepiacademy-install.log
+~/thepiacademy/tpa_tui/.venv/bin/tpa-setup camp 2>&1 | tee ~/thepiacademy-install.log
 ```
 
 Include the failing command and preceding error output when reporting a problem,
